@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use cpui::{
-    App, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Rect, Shortcut, Sizing,
-    Theme, Ui,
+    App, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Place, Rect, Shortcut,
+    Sizing, Theme, Ui,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,7 @@ struct PromptTemplate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppState {
+    #[serde(default)]
     channels: Vec<Channel>,
     templates: Vec<PromptTemplate>,
     last_prompt: String,
@@ -195,44 +196,7 @@ fn aspect_ratio_from_size(size: &str) -> String {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            channels: vec![
-                Channel {
-                    id: "sub2api".into(),
-                    name: "Sub2API 生产站".into(),
-                    kind: "OpenAI 兼容".into(),
-                    base_url: "https://your-sub2api.example/v1".into(),
-                    model: "gpt-image-1".into(),
-                    enabled: true,
-                    protocol: "openai_compatible".into(),
-                },
-                Channel {
-                    id: "openai".into(),
-                    name: "OpenAI 官方".into(),
-                    kind: "OpenAI Images".into(),
-                    base_url: "https://api.openai.com/v1".into(),
-                    model: "gpt-image-1".into(),
-                    enabled: false,
-                    protocol: "openai_compatible".into(),
-                },
-                Channel {
-                    id: "gemini".into(),
-                    name: "Google AI Studio".into(),
-                    kind: "Gemini 原生".into(),
-                    base_url: "https://generativelanguage.googleapis.com".into(),
-                    model: "gemini-2.5-flash-image".into(),
-                    enabled: false,
-                    protocol: "gemini_native".into(),
-                },
-                Channel {
-                    id: "grok".into(),
-                    name: "xAI Grok".into(),
-                    kind: "OpenAI 兼容".into(),
-                    base_url: "https://api.x.ai/v1".into(),
-                    model: "grok-2-image".into(),
-                    enabled: false,
-                    protocol: "openai_compatible".into(),
-                },
-            ],
+            channels: Vec::new(),
             templates: vec![
                 PromptTemplate {
                     id: "sunset".into(),
@@ -259,7 +223,7 @@ impl Default for AppState {
             last_model: "GPT Image".into(),
             last_size: "1536 × 1024".into(),
             last_quantity: "4 张".into(),
-            last_channel: "Sub2API 生产站".into(),
+            last_channel: String::new(),
             last_reference_path: String::new(),
             last_reference_name: "海岸灯塔.png".into(),
             last_reference_paths: Vec::new(),
@@ -288,10 +252,21 @@ impl Store {
         let dir = app_data_dir();
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("state.json");
-        let state = fs::read(&path)
+        let mut state: AppState = fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
+        let legacy_ids = ["sub2api", "openai", "gemini", "grok"];
+        if !state.channels.is_empty()
+            && state.channels.len() <= legacy_ids.len()
+            && state
+                .channels
+                .iter()
+                .all(|channel| legacy_ids.contains(&channel.id.as_str()))
+        {
+            state.channels.clear();
+            state.last_channel.clear();
+        }
         let store = Self {
             root: dir,
             path,
@@ -1036,6 +1011,10 @@ struct Workbench {
     show_settings: bool,
     settings_section: String,
     settings_query: String,
+    interface_name: String,
+    interface_url: String,
+    interface_model: String,
+    interface_protocol: String,
     show_template: bool,
     show_prompt_editor: bool,
     editing_template: Option<usize>,
@@ -1215,10 +1194,18 @@ impl Workbench {
             more_settings_open: false,
             prompt_save_pending: false,
             last_prompt_persist: None,
-            channel: if state.last_channel.is_empty() {
-                "Sub2API 生产站".into()
-            } else {
+            channel: if state
+                .channels
+                .iter()
+                .any(|channel| channel.name == state.last_channel)
+            {
                 state.last_channel.clone()
+            } else {
+                state
+                    .channels
+                    .first()
+                    .map(|channel| channel.name.clone())
+                    .unwrap_or_default()
             },
             selected: 0,
             generation_mode: state.last_generation_mode.clamp(0, 1),
@@ -1226,8 +1213,12 @@ impl Workbench {
             history_query: String::new(),
             history_filter: "全部".into(),
             show_settings: false,
-            settings_section: "供应商/接口".into(),
+            settings_section: "接口".into(),
             settings_query: String::new(),
+            interface_name: String::new(),
+            interface_url: String::new(),
+            interface_model: String::new(),
+            interface_protocol: "openai_compatible".into(),
             show_template: false,
             show_prompt_editor: false,
             editing_template: None,
@@ -1703,7 +1694,6 @@ impl Workbench {
                     .ghost();
                 if settings.clicked() {
                     self.show_settings = true;
-                    ui.open_dialog("settings");
                 }
             });
     }
@@ -1961,25 +1951,36 @@ impl Workbench {
                         });
                     }
 
+                    let configured_model =
+                        self.selected_channel_config().map(|channel| channel.model);
                     ui.field("模型").children(|ui| {
-                        let choices = [
-                            ("GPT Image".to_string(), "GPT Image"),
-                            ("Gemini".to_string(), "Gemini"),
-                            ("Grok Imagine".to_string(), "Grok Imagine"),
-                        ];
-                        if ui.select(&mut self.model, &choices).w_fill().changed() {
-                            self.save();
+                        if let Some(model) = configured_model
+                            .as_deref()
+                            .filter(|model| !model.is_empty())
+                        {
+                            ui.text(model).text_color(ACCENT);
+                        } else {
+                            ui.text("请先在设置 › 接口中配置模型").text_sm().muted();
                         }
                     });
-                    ui.field("生图通道").children(|ui| {
-                        let choices = [
-                            ("Sub2API 生产站".to_string(), "Sub2API 生产站"),
-                            ("OpenAI 官方".to_string(), "OpenAI 官方"),
-                            ("Google AI Studio".to_string(), "Google AI Studio"),
-                            ("xAI Grok".to_string(), "xAI Grok"),
-                        ];
-                        if ui.select(&mut self.channel, &choices).w_fill().changed() {
-                            self.save();
+                    ui.field("生图接口").children(|ui| {
+                        let choices = self
+                            .store
+                            .state
+                            .channels
+                            .iter()
+                            .map(|channel| (channel.name.clone(), channel.name.clone()))
+                            .collect::<Vec<_>>();
+                        if choices.is_empty() {
+                            ui.text("请先在设置 › 接口中手动添加接口").text_sm().muted();
+                        } else {
+                            if !choices.iter().any(|(name, _)| name == &self.channel) {
+                                self.channel = choices[0].0.clone();
+                                self.save();
+                            }
+                            if ui.select(&mut self.channel, &choices).w_fill().changed() {
+                                self.save();
+                            }
                         }
                     });
 
@@ -2216,41 +2217,32 @@ impl Workbench {
         }
     }
 
-    fn selected_channel_config(&self) -> Channel {
+    fn selected_channel_config(&self) -> Option<Channel> {
         self.store
             .state
             .channels
             .iter()
             .find(|channel| channel.name == self.channel)
             .cloned()
-            .unwrap_or_else(|| self.store.state.channels[0].clone())
     }
 
     fn normalize_model_for_channel(&mut self) {
-        let channel = self.selected_channel_config();
-        let expected = match channel.id.as_str() {
-            "openai" => Some("GPT Image"),
-            "gemini" => Some("Gemini"),
-            "grok" => Some("Grok Imagine"),
-            _ => None,
-        };
-        if let Some(expected) = expected
-            && self.model != expected
-        {
-            self.model = expected.into();
+        if let Some(channel) = self.selected_channel_config() {
+            if !channel.model.is_empty() && self.model != channel.model {
+                self.model = channel.model;
+                self.save();
+            }
+        } else if !self.store.state.channels.is_empty() {
+            self.channel = self.store.state.channels[0].name.clone();
             self.save();
         }
     }
 
     fn resolved_api_model(&self, channel: &Channel) -> String {
-        if channel.id == "openai" || channel.id == "gemini" || channel.id == "grok" {
-            return channel.model.clone();
-        }
-        match self.model.as_str() {
-            "GPT Image" => "gpt-image-1".into(),
-            "Gemini" => "gemini-2.5-flash-image".into(),
-            "Grok Imagine" => "grok-2-image".into(),
-            _ => channel.model.clone(),
+        if channel.model.trim().is_empty() {
+            self.model.clone()
+        } else {
+            channel.model.clone()
         }
     }
 
@@ -2259,7 +2251,11 @@ impl Workbench {
     }
 
     fn start_generation_with_reference(&mut self, reference_override: Option<PathBuf>) {
-        let channel = self.selected_channel_config();
+        let Some(channel) = self.selected_channel_config() else {
+            self.generation_status = Some("请先在设置 › 接口中添加并选择接口".into());
+            self.generated_notice = Some("尚未配置生图接口".into());
+            return;
+        };
         let quantity = self.quantity_count();
         let provider = channel.name.clone();
         let prompt = self.prompt.clone();
@@ -3429,26 +3425,27 @@ impl Workbench {
         if self.settings_section == "通道"
             || !matches!(
                 self.settings_section.as_str(),
-                "供应商/接口" | "外观" | "数据" | "关于"
+                "接口" | "外观" | "数据" | "关于"
             )
         {
-            self.settings_section = "供应商/接口".into();
+            self.settings_section = "接口".into();
         }
         let sections = [
-            ("供应商/接口", IconName::Server),
+            ("接口", IconName::Server),
             ("外观", IconName::Palette),
             ("数据", IconName::Database),
             ("关于", IconName::Info),
         ];
         let mut close_requested = false;
+        let mut add_interface = false;
+        let mut remove_interface: Option<usize> = None;
+        let mut default_interface: Option<String> = None;
 
-        ui.column().w_fill().h(600).gap(0).children(|ui| {
-            ui.row().w_fill().h(34).items_center().px(4).children(|ui| {
-                ui.text(format!("设置 › {}", self.settings_section))
-                    .text_sm()
-                    .muted()
-                    .truncate()
-                    .w_fill();
+        ui.column().w_fill().h_fill().gap(0).children(|ui| {
+            ui.row().w_fill().h(42).items_center().px(16).children(|ui| {
+                ui.text("●  ●  ●").text_color(SUBTEXT).text_size(13);
+                ui.spacer();
+                ui.text("设置").font_semibold().text_size(18);
                 ui.spacer();
                 if ui
                     .button("关闭")
@@ -3464,9 +3461,9 @@ impl Workbench {
             ui.separator();
             ui.row().w_fill().h_fill().gap(0).children(|ui| {
                 ui.column()
-                    .w(148)
+                    .w(260)
                     .h_fill()
-                    .p(10)
+                    .p(16)
                     .gap(8)
                     .bg(PANEL)
                     .children(|ui| {
@@ -3502,8 +3499,16 @@ impl Workbench {
                             .muted();
                     });
 
-                ui.column().w_fill().h_fill().p(16).children(|ui| {
-                    ui.scroll().w_fill().h_fill().gap(14).children(|ui| {
+                ui.column().w_fill().h_fill().children(|ui| {
+                    ui.row().w_fill().h(44).items_center().px(20).children(|ui| {
+                        ui.text(format!("设置 › {}", self.settings_section))
+                            .text_size(18)
+                            .muted()
+                            .truncate()
+                            .w_fill();
+                    });
+                    ui.separator();
+                    ui.scroll().w_fill().h_fill().p(20).gap(14).children(|ui| {
                         match self.settings_section.as_str() {
                             "外观" => {
                                 ui.text("外观").font_semibold().text_size(18);
@@ -3558,7 +3563,7 @@ impl Workbench {
                                     if let Some(note) = &self.settings_notice {
                                         ui.text(note).text_sm().text_color(GREEN);
                                     }
-                                    ui.row().gap(8).children(|ui| {
+                                    ui.row().w_fill().gap(8).children(|ui| {
                                         if ui.button("整库备份").icon(IconName::Save).outline().clicked() {
                                             self.backup_library();
                                         }
@@ -3598,31 +3603,82 @@ impl Workbench {
                                     });
                                 });
                             }
-                            "供应商/接口" => {
-                                ui.text("供应商与接口").font_semibold().text_size(18);
-                                ui.text("统一管理供应商、协议、模型、接口地址和凭据")
+                            "接口" => {
+                                ui.text("接口").font_semibold().text_size(18);
+                                ui.text("手动管理生图接口、协议、模型、地址和凭据")
                                     .text_sm()
                                     .muted();
-                                let channel_choices = self
-                                    .store
-                                    .state
-                                    .channels
-                                    .iter()
-                                    .map(|channel| (channel.name.clone(), channel.name.clone()))
-                                    .collect::<Vec<_>>();
                                 ui.card().children(|ui| {
-                                    ui.text("默认供应商与生图通道").font_semibold();
-                                    if !channel_choices.is_empty()
-                                        && ui.select(&mut self.channel, &channel_choices).w_fill().changed()
-                                    {
-                                        self.save();
-                                    }
-                                    ui.text("文生图与图生图都会使用这里选择的默认通道。")
+                                    ui.text("新增接口").font_semibold();
+                                    ui.text("支持 OpenAI 兼容接口和 Gemini 原生接口")
                                         .text_sm()
                                         .muted();
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text("接口名称").text_sm().muted();
+                                            ui.text_input(&mut self.interface_name).w_fill();
+                                        });
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text("模型名称").text_sm().muted();
+                                            ui.text_input(&mut self.interface_model).w_fill();
+                                        });
+                                    });
+                                    ui.row().w_fill().gap(8).children(|ui| {
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text("接口协议").text_sm().muted();
+                                            let protocol_choices = [
+                                                ("openai_compatible".to_string(), "OpenAI 兼容"),
+                                                ("gemini_native".to_string(), "Gemini 原生"),
+                                            ];
+                                            ui.select(&mut self.interface_protocol, &protocol_choices)
+                                                .w_fill();
+                                        });
+                                        ui.column().w_fill().gap(4).children(|ui| {
+                                            ui.text("接口地址").text_sm().muted();
+                                            ui.text_input(&mut self.interface_url).w_fill();
+                                        });
+                                    });
+                                    if ui
+                                        .button("添加接口")
+                                        .icon(IconName::Plus)
+                                        .primary()
+                                        .clicked()
+                                    {
+                                        add_interface = true;
+                                    }
                                 });
-                                ui.text("供应商配置").font_semibold();
-                                ui.text("Sub2API 等中转站使用 OpenAI 兼容协议，Gemini 官方通道使用原生接口。")
+                                if let Some(note) = &self.settings_notice {
+                                    ui.text(note).text_sm().text_color(GREEN);
+                                }
+                                ui.text("已添加接口").font_semibold();
+                                if self.store.state.channels.is_empty() {
+                                    ui.card().children(|ui| {
+                                        ui.text("还没有接口").font_semibold();
+                                        ui.text("请在上方填写接口名称、模型和地址，然后点击添加接口。")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                }
+                                if !self.store.state.channels.is_empty() {
+                                    let channel_choices = self
+                                        .store
+                                        .state
+                                        .channels
+                                        .iter()
+                                        .map(|channel| (channel.name.clone(), channel.name.clone()))
+                                        .collect::<Vec<_>>();
+                                    ui.card().children(|ui| {
+                                        ui.text("默认接口与生图通道").font_semibold();
+                                        if ui.select(&mut self.channel, &channel_choices).w_fill().changed() {
+                                            self.save();
+                                        }
+                                        ui.text("文生图与图生图都会使用这里选择的默认接口。")
+                                            .text_sm()
+                                            .muted();
+                                    });
+                                }
+                                ui.text("接口配置").font_semibold();
+                                ui.text("每个接口都由你手动添加，协议和模型按接口实际能力填写。")
                                     .text_sm()
                                     .muted();
                                 for index in 0..self.store.state.channels.len() {
@@ -3662,6 +3718,17 @@ impl Workbench {
                                             if ui.button("设置密钥").icon(IconName::Key).small().primary().clicked() {
                                                 open_key_dialog = true;
                                             }
+                                            if ui
+                                                .button(if self.channel == channel.name { "默认" } else { "设为默认" })
+                                                .small()
+                                                .outline()
+                                                .clicked()
+                                            {
+                                                default_interface = Some(channel.name.clone());
+                                            }
+                                            if ui.button("删除").small().ghost().clicked() {
+                                                remove_interface = Some(index);
+                                            }
                                         });
                                     });
                                     if endpoint_changed {
@@ -3697,8 +3764,64 @@ impl Workbench {
             });
         });
 
+        if add_interface {
+            let name = self.interface_name.trim().to_string();
+            let model = self.interface_model.trim().to_string();
+            let base_url = self.interface_url.trim().to_string();
+            if name.is_empty() || model.is_empty() || base_url.is_empty() {
+                self.settings_notice = Some("请填写接口名称、模型名称和接口地址".into());
+            } else if self
+                .store
+                .state
+                .channels
+                .iter()
+                .any(|channel| channel.name == name)
+            {
+                self.settings_notice = Some("接口名称已经存在，请换一个名称".into());
+            } else {
+                let kind = if self.interface_protocol == "gemini_native" {
+                    "Gemini 原生"
+                } else {
+                    "OpenAI 兼容"
+                };
+                self.store.state.channels.push(Channel {
+                    id: Uuid::new_v4().to_string(),
+                    name: name.clone(),
+                    kind: kind.into(),
+                    base_url,
+                    model,
+                    enabled: true,
+                    protocol: self.interface_protocol.clone(),
+                });
+                self.channel = name;
+                self.interface_name.clear();
+                self.interface_model.clear();
+                self.interface_url.clear();
+                self.settings_notice = Some("接口已添加，请设置对应的 API Key".into());
+                self.save();
+            }
+        }
+        if let Some(name) = default_interface {
+            self.channel = name;
+            self.save();
+        }
+        if let Some(index) = remove_interface
+            && index < self.store.state.channels.len()
+        {
+            let removed = self.store.state.channels.remove(index);
+            if self.channel == removed.name {
+                self.channel = self
+                    .store
+                    .state
+                    .channels
+                    .first()
+                    .map(|channel| channel.name.clone())
+                    .unwrap_or_default();
+            }
+            self.settings_notice = Some(format!("已删除接口：{}", removed.name));
+            self.save();
+        }
         if close_requested {
-            ui.close_dialog("settings");
             self.show_settings = false;
         }
     }
@@ -4117,11 +4240,22 @@ impl App for Workbench {
                     Page::Prompts => self.draw_prompts(ui),
                 });
         });
-        ui.dialog("settings")
-            .title("设置")
-            .children(|ui| self.draw_settings(ui));
-        if self.show_settings && !ui.is_dialog_open("settings") {
-            self.show_settings = false;
+        if self.show_settings {
+            let scrim = ui
+                .overlay(Place::Fill)
+                .bg(Color::hex(0x000000).alpha(0.72))
+                .children(|ui| ui.custom_area(98, Sizing::FILL, Sizing::FILL).response());
+            if scrim.clicked() {
+                self.show_settings = false;
+            }
+            ui.overlay(Place::Center)
+                .size(1040, 760)
+                .bg(SURFACE)
+                .border(1, BORDER)
+                .rounded(18)
+                .shadow_lg()
+                .overflow_hidden()
+                .children(|ui| self.draw_settings(ui));
         }
         if self.show_template && !ui.is_dialog_open("template") {
             ui.open_dialog("template");

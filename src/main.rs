@@ -3443,7 +3443,11 @@ impl Workbench {
 
         ui.column().w_fill().h_fill().gap(0).children(|ui| {
             ui.row().w_fill().h(42).items_center().px(16).children(|ui| {
-                ui.text("●  ●  ●").text_color(SUBTEXT).text_size(13);
+                ui.row().gap(6).items_center().children(|ui| {
+                    ui.text("●").text_color(Color::hex(0xFF5F57)).text_size(16);
+                    ui.text("●").text_color(Color::hex(0xFEBC2E)).text_size(16);
+                    ui.text("●").text_color(Color::hex(0x28C840)).text_size(16);
+                });
                 ui.spacer();
                 ui.text("设置").font_semibold().text_size(18);
                 ui.spacer();

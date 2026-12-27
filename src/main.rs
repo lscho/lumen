@@ -3442,14 +3442,13 @@ impl Workbench {
         ];
         let mut close_requested = false;
 
-        ui.column().w_fill().h(500).gap(0).children(|ui| {
-            ui.row().w_fill().h(42).items_center().px(4).children(|ui| {
-                ui.column().gap(1).children(|ui| {
-                    ui.text("设置").font_semibold().text_size(17);
-                    ui.text(format!("设置 › {}", self.settings_section))
-                        .text_sm()
-                        .muted();
-                });
+        ui.column().w_fill().h(600).gap(0).children(|ui| {
+            ui.row().w_fill().h(34).items_center().px(4).children(|ui| {
+                ui.text(format!("设置 › {}", self.settings_section))
+                    .text_sm()
+                    .muted()
+                    .truncate()
+                    .w_fill();
                 ui.spacer();
                 if ui
                     .button("关闭")
@@ -3628,29 +3627,28 @@ impl Workbench {
                                     .muted();
                                 for index in 0..self.store.state.channels.len() {
                                     let channel = self.store.state.channels[index].clone();
-                                    let protocol = match channel.protocol_name() {
-                                        "gemini_native" => "Gemini 原生",
-                                        "openai_compatible" => "OpenAI 兼容",
-                                        other => other,
-                                    };
                                     let mut endpoint = channel.base_url.clone();
                                     let mut endpoint_changed = false;
                                     let mut open_key_dialog = false;
                                     let mut test_connection = false;
                                     ui.card().children(|ui| {
                                         ui.row().items_center().children(|ui| {
-                                            ui.column().gap(2).children(|ui| {
-                                                ui.text(&channel.name).font_semibold();
-                                                ui.text(format!(
-                                                    "供应商 · {}  ·  协议 · {}  ·  模型 · {}",
-                                                    channel.kind, protocol, channel.model
-                                                ))
+                                            ui.column().w_fill().gap(2).children(|ui| {
+                                                ui.text(&channel.name)
+                                                    .font_semibold()
                                                     .text_sm()
-                                                    .muted();
+                                                    .truncate()
+                                                    .w_fill();
+                                                ui.text(format!("{} · {}", channel.kind, channel.model))
+                                                    .text_sm()
+                                                    .muted()
+                                                    .truncate()
+                                                    .w_fill();
                                             });
-                                            ui.spacer();
                                             ui.text(if channel.enabled { "已启用" } else { "未启用" })
                                                 .text_sm()
+                                                .truncate()
+                                                .w(60)
                                                 .text_color(if channel.enabled { GREEN } else { SUBTEXT });
                                         });
                                         let input = ui.text_input(&mut endpoint)

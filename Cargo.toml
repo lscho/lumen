@@ -1,0 +1,22 @@
+[package]
+name = "ai-image-workbench"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+
+[dependencies]
+cpui = { version = "0.2.0", features = ["jpeg", "webp"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.30", features = ["v4", "serde"] }
+base64 = "0.22.1"
+ureq = { version = "=3.3.0", default-features = false, features = ["json", "rustls"] }
+
+[patch.crates-io]
+owned_ttf_parser = { path = "vendor/owned_ttf_parser" }
+
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Security_Credentials"] }

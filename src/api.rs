@@ -1,0 +1,376 @@
+use std::time::Duration;
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone)]
+pub struct ImageRequest {
+    pub base_url: String,
+    pub api_key: String,
+    pub protocol: String,
+    pub model: String,
+    pub prompt: String,
+    pub quantity: usize,
+    pub size: String,
+    pub quality: Option<String>,
+    pub output_format: Option<String>,
+    pub reference_png: Option<Vec<u8>>,
+    pub reference_mime_type: Option<String>,
+    pub reference_filename: Option<String>,
+    pub reference_images: Vec<ReferenceImage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReferenceImage {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub filename: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImageResult {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+}
+
+pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build()
+        .into();
+    let protocol = request.protocol.to_ascii_lowercase();
+    if protocol.contains("gemini") {
+        generate_gemini(&agent, request)
+    } else if request.reference_png.is_some() || !request.reference_images.is_empty() {
+        generate_openai_edit(&agent, request)
+    } else {
+        generate_openai_generation(&agent, request)
+    }
+}
+
+pub fn test_connection(
+    base_url: &str,
+    api_key: &str,
+    protocol: &str,
+    model: &str,
+) -> Result<(), String> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    if protocol.to_ascii_lowercase().contains("gemini") {
+        let endpoint = format!(
+            "{}/v1beta/models/{model}?key={api_key}",
+            base_url.trim_end_matches('/')
+        );
+        agent
+            .get(&endpoint)
+            .call()
+            .map(|_| ())
+            .map_err(|error| format_http_error(&endpoint, error))
+    } else {
+        let endpoint = join_endpoint(base_url, "models");
+        agent
+            .get(&endpoint)
+            .header("Authorization", format!("Bearer {api_key}"))
+            .call()
+            .map(|_| ())
+            .map_err(|error| format_http_error(&endpoint, error))
+    }
+}
+
+fn generate_openai_generation(
+    agent: &ureq::Agent,
+    request: ImageRequest,
+) -> Result<Vec<ImageResult>, String> {
+    let endpoint = join_endpoint(&request.base_url, "images/generations");
+    let mut body = json!({
+        "model": &request.model,
+        "prompt": &request.prompt,
+        "n": request.quantity.clamp(1, 10),
+        "size": normalize_size(&request.size),
+        "response_format": "b64_json"
+    });
+    if let Some(quality) = request.quality {
+        body["quality"] = Value::String(quality);
+    }
+    if let Some(output_format) = request.output_format {
+        body["output_format"] = Value::String(output_format);
+    }
+    let mut response = agent
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", request.api_key))
+        .header("Content-Type", "application/json")
+        .send_json(body)
+        .map_err(|error| format_http_error(&endpoint, error))?;
+    let payload: Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|error| format!("无法解析图片接口返回值：{error}"))?;
+    parse_openai_images(agent, payload)
+}
+
+fn generate_openai_edit(
+    agent: &ureq::Agent,
+    request: ImageRequest,
+) -> Result<Vec<ImageResult>, String> {
+    let endpoint = join_endpoint(&request.base_url, "images/edits");
+    let boundary = format!("----LumenForm{}", uuid::Uuid::new_v4().simple());
+    let mut body = Vec::new();
+    push_field(&mut body, &boundary, "model", &request.model);
+    push_field(&mut body, &boundary, "prompt", &request.prompt);
+    push_field(
+        &mut body,
+        &boundary,
+        "n",
+        &request.quantity.clamp(1, 10).to_string(),
+    );
+    push_field(&mut body, &boundary, "size", &normalize_size(&request.size));
+    if let Some(quality) = request.quality.as_deref() {
+        push_field(&mut body, &boundary, "quality", quality);
+    }
+    if let Some(output_format) = request.output_format.as_deref() {
+        push_field(&mut body, &boundary, "output_format", output_format);
+    }
+    let mut references = request.reference_images;
+    if references.is_empty()
+        && let Some(bytes) = request.reference_png
+    {
+        references.push(ReferenceImage {
+            bytes,
+            mime_type: request
+                .reference_mime_type
+                .unwrap_or_else(|| "image/png".into()),
+            filename: request
+                .reference_filename
+                .unwrap_or_else(|| "reference.png".into()),
+        });
+    }
+    if references.is_empty() {
+        return Err("图生图缺少参考图".to_string());
+    }
+    for (index, reference) in references.iter().enumerate() {
+        let filename = reference
+            .filename
+            .chars()
+            .map(|character| match character {
+                '"' | '\r' | '\n' => '_',
+                _ => character,
+            })
+            .collect::<String>();
+        let field_name = if index == 0 { "image" } else { "image[]" };
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!(
+                "Content-Disposition: form-data; name=\"{field_name}\"; filename=\"{filename}\"\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", reference.mime_type).as_bytes());
+        body.extend_from_slice(&reference.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let mut response = agent
+        .post(&endpoint)
+        .header("Authorization", format!("Bearer {}", request.api_key))
+        .header(
+            "Content-Type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .send(body)
+        .map_err(|error| format_http_error(&endpoint, error))?;
+    let payload: Value = response
+        .body_mut()
+        .read_json()
+        .map_err(|error| format!("无法解析图片编辑接口返回值：{error}"))?;
+    parse_openai_images(agent, payload)
+}
+
+fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<ImageResult>, String> {
+    let endpoint_base = request.base_url.trim_end_matches('/');
+    let endpoint = format!(
+        "{endpoint_base}/v1beta/models/{}:generateContent?key={}",
+        request.model, request.api_key
+    );
+    let mut parts = vec![json!({ "text": &request.prompt })];
+    if !request.reference_images.is_empty() {
+        parts.extend(request.reference_images.iter().map(|reference| {
+            json!({
+                "inlineData": {
+                    "mimeType": reference.mime_type,
+                    "data": BASE64.encode(&reference.bytes)
+                }
+            })
+        }));
+    } else if let Some(bytes) = request.reference_png.as_ref() {
+        parts.push(json!({
+            "inlineData": {
+                "mimeType": request
+                    .reference_mime_type
+                    .as_deref()
+                    .unwrap_or("image/png"),
+                "data": BASE64.encode(bytes)
+            }
+        }));
+    }
+    let body = json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": { "responseModalities": ["TEXT", "IMAGE"] }
+    });
+    let mut results = Vec::new();
+    for _ in 0..request.quantity.clamp(1, 4) {
+        let mut response = agent
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .send_json(body.clone())
+            .map_err(|error| format_http_error(&endpoint, error))?;
+        let payload: Value = response
+            .body_mut()
+            .read_json()
+            .map_err(|error| format!("无法解析 Gemini 返回值：{error}"))?;
+        let image = payload
+            .pointer("/candidates/0/content/parts")
+            .and_then(Value::as_array)
+            .and_then(|parts| {
+                parts.iter().find_map(|part| {
+                    let inline = part.get("inlineData")?;
+                    let data = inline.get("data")?.as_str()?;
+                    Some(ImageResult {
+                        bytes: BASE64
+                            .decode(data)
+                            .map_err(|error| format!("Gemini 图片数据无效：{error}"))
+                            .ok()?,
+                        mime_type: inline
+                            .get("mimeType")
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .to_string(),
+                    })
+                })
+            })
+            .ok_or_else(|| "Gemini 返回中没有图片数据".to_string())?;
+        results.push(image);
+    }
+    Ok(results)
+}
+
+fn parse_openai_images(agent: &ureq::Agent, payload: Value) -> Result<Vec<ImageResult>, String> {
+    let entries = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            payload
+                .get("error")
+                .and_then(|error| error.get("message"))
+                .and_then(Value::as_str)
+                .map(|message| format!("图片接口错误：{message}"))
+                .unwrap_or_else(|| "图片接口返回中没有 data 数组".to_string())
+        })?;
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some(data) = entry.get("b64_json").and_then(Value::as_str) {
+                return Ok(ImageResult {
+                    bytes: BASE64
+                        .decode(data)
+                        .map_err(|error| format!("图片 Base64 数据无效：{error}"))?,
+                    mime_type: "image/png".into(),
+                });
+            }
+            if let Some(url) = entry.get("url").and_then(Value::as_str) {
+                let mut response = agent
+                    .get(url)
+                    .call()
+                    .map_err(|error| format_http_error(url, error))?;
+                return Ok(ImageResult {
+                    bytes: response
+                        .body_mut()
+                        .read_to_vec()
+                        .map_err(|error| format!("无法下载生成图片：{error}"))?,
+                    mime_type: "image/png".into(),
+                });
+            }
+            Err("图片接口条目没有 b64_json 或 url".to_string())
+        })
+        .collect()
+}
+
+fn push_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+    );
+    body.extend_from_slice(value.as_bytes());
+    body.extend_from_slice(b"\r\n");
+}
+
+fn join_endpoint(base_url: &str, path: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    if base.ends_with("/v1") || base.ends_with("/v1beta") {
+        format!("{base}/{path}")
+    } else {
+        format!("{base}/v1/{path}")
+    }
+}
+
+fn normalize_size(size: &str) -> String {
+    size.replace(' ', "").replace('×', "x")
+}
+
+pub fn image_mime_type(filename: &str) -> &'static str {
+    match filename
+        .rsplit_once('.')
+        .map(|(_, extension)| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    }
+}
+
+fn format_http_error(endpoint: &str, error: ureq::Error) -> String {
+    format!("请求 {endpoint} 失败：{error}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_image_sizes() {
+        assert_eq!(normalize_size("1536 × 1024"), "1536x1024");
+        assert_eq!(normalize_size("1024 × 1024"), "1024x1024");
+    }
+
+    #[test]
+    fn joins_openai_v1_endpoint() {
+        assert_eq!(
+            join_endpoint("https://example.test/v1", "images/generations"),
+            "https://example.test/v1/images/generations"
+        );
+        assert_eq!(
+            join_endpoint("https://example.test", "models"),
+            "https://example.test/v1/models"
+        );
+    }
+
+    #[test]
+    fn parses_base64_openai_result() {
+        let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
+        let payload = json!({ "data": [{ "b64_json": BASE64.encode(b"png") }] });
+        let images = parse_openai_images(&agent, payload).expect("image result");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].bytes, b"png");
+    }
+
+    #[test]
+    fn maps_reference_image_mime_types() {
+        assert_eq!(image_mime_type("reference.JPG"), "image/jpeg");
+        assert_eq!(image_mime_type("reference.webp"), "image/webp");
+        assert_eq!(image_mime_type("reference.png"), "image/png");
+        assert_eq!(image_mime_type("reference"), "image/png");
+    }
+}

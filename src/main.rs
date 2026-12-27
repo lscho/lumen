@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const ACCENT: Color = Color::hex(0xA99BFF);
+const ACCENT_DARK: Color = Color::hex(0x2D2754);
 const BG: Color = Color::hex(0x111216);
 const SURFACE: Color = Color::hex(0x1B1C22);
 const PANEL: Color = Color::hex(0x22232A);
@@ -28,6 +29,7 @@ const BORDER: Color = Color::hex(0x363842);
 const TEXT: Color = Color::hex(0xF2F2F5);
 const SUBTEXT: Color = Color::hex(0xA4A5B0);
 const GREEN: Color = Color::hex(0x64D5A2);
+const GREEN_BG: Color = Color::hex(0x18342B);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Channel {
@@ -1639,68 +1641,94 @@ impl Workbench {
     }
 
     fn draw_topbar(&mut self, ui: &mut Ui<'_>) {
-        ui.row()
-            .w_fill()
-            .h(54)
-            .px(20)
-            .gap(18)
-            .items_center()
-            .bg(SURFACE)
-            .children(|ui| {
-                ui.image(&self.logo).size(30, 30).alt("Lumen");
-                ui.text("LUMEN").font_semibold().text_color(TEXT);
-                ui.separator();
-                ui.text(self.page.title()).text_sm().muted();
-                ui.spacer();
-                ui.text("独立生成工作台 · 本地资料库").text_sm().muted();
-            });
-    }
-
-    fn draw_sidebar(&mut self, ui: &mut Ui<'_>) {
-        ui.column()
-            .w(68)
-            .h(Sizing::FILL)
-            .p(10)
-            .gap(8)
-            .items_center()
-            .bg(SURFACE)
-            .children(|ui| {
-                ui.image(&self.logo).size(36, 36).alt("Lumen");
-                ui.separator();
-                for (page, label, icon) in [
-                    (Page::Studio, "生成工作台", IconName::Sparkle),
-                    (Page::Canvas, "无限画布", IconName::PanelRight),
-                    (Page::History, "生成记录", IconName::Clock),
-                    (Page::Prompts, "提示词库", IconName::Bookmark),
-                ] {
-                    let active = self.page == page;
-                    let button = ui.button(label).icon(icon).icon_only().tooltip(label).w(44);
-                    let button = if active {
-                        button.primary()
-                    } else {
-                        button.ghost()
-                    };
-                    if button.clicked() {
-                        self.page = page;
+        let base_theme = ui.theme();
+        ui.column().w_fill().gap(0).bg(SURFACE).children(|ui| {
+            ui.row()
+                .w_fill()
+                .h(70)
+                .px(28)
+                .gap(16)
+                .items_center()
+                .bg(SURFACE)
+                .children(|ui| {
+                    ui.row().gap(10).items_center().children(|ui| {
+                        ui.image(&self.logo).size(30, 30).alt("Lumen");
+                        ui.text("LUMEN")
+                            .text_size(16)
+                            .font_semibold()
+                            .text_color(TEXT);
+                    });
+                    ui.column().w(1).h(32).bg(BORDER).children(|_| {});
+                    ui.row().gap(10).items_center().children(|ui| {
+                        for (page, icon) in [
+                            (Page::Studio, IconName::Sparkle),
+                            (Page::Canvas, IconName::Move),
+                            (Page::History, IconName::Clock),
+                            (Page::Prompts, IconName::Bookmark),
+                        ] {
+                            let active = self.page == page;
+                            let label = page.title();
+                            let mut nav_theme = base_theme;
+                            nav_theme.radius = 9.0;
+                            nav_theme.control_height = 40.0;
+                            nav_theme.spacing = 8.0;
+                            nav_theme.font_size = 14.0;
+                            let clicked = if active {
+                                nav_theme.secondary = ACCENT_DARK;
+                                nav_theme.secondary_foreground = TEXT;
+                                ui.with_theme(nav_theme, |ui| {
+                                    ui.button(label)
+                                        .variant(cpui::ButtonVariant::Secondary)
+                                        .icon(icon)
+                                        .clicked()
+                                })
+                            } else {
+                                nav_theme.muted = PANEL;
+                                nav_theme.foreground = SUBTEXT;
+                                ui.with_theme(nav_theme, |ui| {
+                                    ui.button(label).ghost().icon(icon).clicked()
+                                })
+                            };
+                            if clicked {
+                                self.page = page;
+                            }
+                        }
+                    });
+                    ui.spacer();
+                    let mut settings_theme = base_theme;
+                    settings_theme.surface = PANEL;
+                    settings_theme.muted = MUTED;
+                    settings_theme.foreground = SUBTEXT;
+                    settings_theme.border_strong = BORDER;
+                    settings_theme.radius = 8.0;
+                    settings_theme.control_height = 38.0;
+                    settings_theme.spacing = 8.0;
+                    if ui.with_theme(settings_theme, |ui| {
+                        ui.button("设置")
+                            .outline()
+                            .icon(IconName::Gear)
+                            .clicked()
+                    }) {
+                        self.show_settings = true;
                     }
-                }
-                ui.spacer();
-                let settings = ui
-                    .button("设置")
-                    .icon(IconName::Gear)
-                    .icon_only()
-                    .tooltip("设置")
-                    .w(44)
-                    .ghost();
-                if settings.clicked() {
-                    self.show_settings = true;
-                }
-            });
+                    ui.row()
+                        .h(34)
+                        .px(14)
+                        .rounded_full()
+                        .items_center()
+                        .bg(GREEN_BG)
+                        .children(|ui| {
+                            ui.text("本地模式").text_size(12).text_color(GREEN);
+                        });
+                });
+            ui.separator();
+        });
     }
 
     fn draw_studio(&mut self, ui: &mut Ui<'_>) {
         ui.row().fill().gap(0).children(|ui| {
-            ui.column().w_fill().fill().p(22).gap(16).children(|ui| {
+            self.draw_parameter_panel(ui);
+            ui.column().w_fill().fill().p(24).gap(16).children(|ui| {
                 ui.row().w_fill().items_center().children(|ui| {
                     ui.column().gap(3).children(|ui| {
                         ui.heading("海岸灯塔 · 日落系列");
@@ -1720,7 +1748,7 @@ impl Workbench {
                     self.image_c.clone(),
                     self.image_d.clone(),
                 ];
-                ui.grid_cols(2).w_fill().gap(14).children(|ui| {
+                ui.grid_cols(2).w_fill().gap(16).children(|ui| {
                     for (idx, image) in images.iter().enumerate() {
                         let selected = idx == self.selected;
                         let card = ui
@@ -1780,7 +1808,6 @@ impl Workbench {
                     }
                 });
             });
-            self.draw_parameter_panel(ui);
         });
     }
 
@@ -1800,24 +1827,18 @@ impl Workbench {
         let mut prompt_changed = false;
         let mut generate_requested = false;
         ui.column()
-            .w(380)
+            .w(360)
             .h(Sizing::FILL)
             .bg(SURFACE)
             .children(|ui| {
                 ui.scroll().w_fill().h_fill().p(20).gap(16).children(|ui| {
                     ui.row().items_center().children(|ui| {
-                        ui.column().gap(2).children(|ui| {
-                            ui.text("✦ CREATE").text_sm().text_color(ACCENT);
-                            ui.text(if self.generation_mode == 0 {
-                                "文生图"
-                            } else {
-                                "图生图"
-                            })
+                        ui.text("生成参数")
                             .font_semibold()
-                            .text_size(20);
-                        });
+                            .text_size(19)
+                            .text_color(TEXT);
                         ui.spacer();
-                        ui.text("本地已保存").text_sm().text_color(GREEN);
+                        ui.text("已保存").text_sm().text_color(GREEN);
                     });
                     let mode_changed =
                         ui.segmented(&mut self.generation_mode)
@@ -2531,9 +2552,8 @@ impl Workbench {
         ui.column().fill().children(|ui| {
             ui.row()
                 .w_fill()
-                .h(56)
-                .px(22)
-                .py(14)
+                .h(60)
+                .px(28)
                 .items_center()
                 .bg(SURFACE)
                 .children(|ui| {
@@ -2716,12 +2736,12 @@ impl Workbench {
 
                 let canvas_rect = paint_rect;
                 ui.column()
-                    .w(74)
+                    .w(88)
                     .h_fill()
                     .absolute()
                     .left(0)
                     .top(0)
-                    .p(10)
+                    .p(8)
                     .gap(8)
                     .bg(SURFACE)
                     .children(|ui| {
@@ -2733,8 +2753,23 @@ impl Workbench {
                             ("裁剪", IconName::Crop),
                             ("重绘", IconName::Sparkle),
                         ] {
-                            let button = ui.button(name).icon(icon).ghost().small().w_fill();
-                            if button.clicked() {
+                            let active = self.active_canvas_tool == name;
+                            let clicked = if active {
+                                let mut tool_theme = ui.theme();
+                                tool_theme.secondary = ACCENT_DARK;
+                                tool_theme.secondary_foreground = ACCENT;
+                                ui.with_theme(tool_theme, |ui| {
+                                    ui.button(name)
+                                        .variant(cpui::ButtonVariant::Secondary)
+                                        .icon(icon)
+                                        .small()
+                                        .w_fill()
+                                        .clicked()
+                                })
+                            } else {
+                                ui.button(name).icon(icon).ghost().small().w_fill().clicked()
+                            };
+                            if clicked {
                                 self.active_canvas_tool = name.into();
                             }
                         }
@@ -4232,19 +4267,23 @@ impl App for Workbench {
         self.poll_connection();
         self.flush_prompt_save(ui);
         self.draw_topbar(ui);
-        ui.row().w_fill().h(Sizing::FILL).children(|ui| {
-            self.draw_sidebar(ui);
-            ui.column()
-                .w_fill()
-                .h(Sizing::FILL)
-                .children(|ui| match self.page {
-                    Page::Studio => self.draw_studio(ui),
-                    Page::Canvas => self.draw_canvas(ui),
-                    Page::History => self.draw_history(ui),
-                    Page::Prompts => self.draw_prompts(ui),
-                });
-        });
+        ui.column()
+            .w_fill()
+            .h(Sizing::FILL)
+            .children(|ui| match self.page {
+                Page::Studio => self.draw_studio(ui),
+                Page::Canvas => self.draw_canvas(ui),
+                Page::History => self.draw_history(ui),
+                Page::Prompts => self.draw_prompts(ui),
+            });
         if self.show_settings {
+            if ui.key_pressed(Key::Escape)
+                && !ui.is_dialog_open("template")
+                && !ui.is_dialog_open("key")
+                && !ui.is_dialog_open("prompt-editor")
+            {
+                self.show_settings = false;
+            }
             let scrim = ui
                 .overlay(Place::Fill)
                 .bg(Color::hex(0x000000).alpha(0.72))

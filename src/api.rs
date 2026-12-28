@@ -18,6 +18,9 @@ pub struct ImageRequest {
     pub reference_mime_type: Option<String>,
     pub reference_filename: Option<String>,
     pub reference_images: Vec<ReferenceImage>,
+    /// OpenAI-compatible image edits accept a transparent PNG mask. Transparent pixels are
+    /// regenerated and opaque pixels are preserved.
+    pub mask_png: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,8 +43,14 @@ pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
         .into();
     let protocol = request.protocol.to_ascii_lowercase();
     if protocol.contains("gemini") {
+        if request.mask_png.is_some() {
+            return Err("当前 Gemini 接口不支持局部蒙版重绘".into());
+        }
         generate_gemini(&agent, request)
-    } else if request.reference_png.is_some() || !request.reference_images.is_empty() {
+    } else if request.mask_png.is_some()
+        || request.reference_png.is_some()
+        || !request.reference_images.is_empty()
+    {
         generate_openai_edit(&agent, request)
     } else {
         generate_openai_generation(&agent, request)
@@ -168,6 +177,15 @@ fn generate_openai_edit(
         );
         body.extend_from_slice(format!("Content-Type: {}\r\n\r\n", reference.mime_type).as_bytes());
         body.extend_from_slice(&reference.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    if let Some(mask) = request.mask_png {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            b"Content-Disposition: form-data; name=\"mask\"; filename=\"mask.png\"\r\n",
+        );
+        body.extend_from_slice(b"Content-Type: image/png\r\n\r\n");
+        body.extend_from_slice(&mask);
         body.extend_from_slice(b"\r\n");
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
@@ -372,5 +390,29 @@ mod tests {
         assert_eq!(image_mime_type("reference.webp"), "image/webp");
         assert_eq!(image_mime_type("reference.png"), "image/png");
         assert_eq!(image_mime_type("reference"), "image/png");
+    }
+
+    #[test]
+    fn rejects_masks_for_gemini_before_network_access() {
+        let request = ImageRequest {
+            base_url: "https://example.test".into(),
+            api_key: "test-key".into(),
+            protocol: "Gemini 原生".into(),
+            model: "gemini-2.5-flash-image".into(),
+            prompt: "局部修改".into(),
+            quantity: 1,
+            size: "1024x1024".into(),
+            quality: None,
+            output_format: None,
+            reference_png: Some(vec![1, 2, 3]),
+            reference_mime_type: Some("image/png".into()),
+            reference_filename: Some("reference.png".into()),
+            reference_images: Vec::new(),
+            mask_png: Some(vec![4, 5, 6]),
+        };
+        assert_eq!(
+            generate(request).unwrap_err(),
+            "当前 Gemini 接口不支持局部蒙版重绘"
+        );
     }
 }

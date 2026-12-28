@@ -59,9 +59,9 @@ macOS 应用包位于 `target/Lumen.app`。应用资料默认保存到 `~/Librar
 
 ## GitHub 构建与发布
 
-`.github/workflows/build.yml` 会在主分支推送、Pull Request 和手动运行时执行格式检查、测试、Clippy 和四个平台构建。构建矩阵包含 macOS arm64、macOS Intel、Windows x64 和 Linux x64。
+`.github/workflows/build.yml` 仅在推送 `v*` 标签时触发，执行格式检查、测试、Clippy 和四个平台构建。构建矩阵包含 macOS arm64、macOS Intel、Windows x64 和 Linux x64。
 
-推送 `v*` 标签时，工作流会把 macOS ZIP/DMG、Windows ZIP 和 Linux tar.gz 自动发布到 GitHub Release。macOS 包会生成 `Lumen.icns`、创建 `.app`、执行签名校验并生成 DMG。正式 Developer ID 签名可以在仓库环境中通过 `SIGN_IDENTITY` 扩展脚本接入。
+构建通过后，工作流会把 macOS ZIP/DMG、Windows ZIP 和 Linux tar.gz 自动发布到 GitHub Release。macOS 包会生成 `Lumen.icns`、创建 `.app`、执行签名校验并生成 DMG。正式 Developer ID 签名可以在仓库环境中通过 `SIGN_IDENTITY` 扩展脚本接入。
 
 本地生成 macOS 安装包可以运行：
 

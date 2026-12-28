@@ -29,6 +29,7 @@ python3 design/generate_designs.py
 | 生成记录 | `Workbench::draw_history` |
 | 提示词库 | `Workbench::draw_prompts` |
 | 设置弹窗 | `Workbench::draw_settings` |
+| 局部重绘弹窗 | `Workbench::draw_local_redraw_editor` |
 | 模板弹窗 | `Workbench::draw_template_dialog` |
 
 ## 资产说明
@@ -44,6 +45,7 @@ python3 design/generate_designs.py
 - 两列四图结果布局
 - 无限画布点阵、缩放、手抓平移、节点选择、新增、删除和批次分组折叠
 - 无限画布节点直接显示本地资源，选中节点可以执行变体、扩展画面和重绘
+- 无限画布左上角保留一级页面下拉菜单，不显示独立的返回按钮
 - 生成记录从 SQLite 读取，支持搜索、完成状态筛选、收藏和参数复用
 - 提示词库支持分类、变量识别、收藏、新建、编辑、删除和参数预设
 - 设置弹窗支持分类导航、接口地址、异步连接测试、Keychain / Credential Manager 密钥入口、整库备份和恢复
@@ -51,6 +53,7 @@ python3 design/generate_designs.py
 - JSON 状态持久化，包含最近使用通道
 - 项目导出会复制图片到独立项目目录，导入时恢复画布场景和资源
 - OpenAI Images 兼容生成与编辑、Gemini 原生 `generateContent`、Grok Imagine 兼容入口
+- 设置弹窗和局部重绘弹窗共用平台化窗口按钮，macOS 使用左上角交通灯，Windows 和 Linux 使用右上角关闭按钮
 
 ## 后续工程项
 

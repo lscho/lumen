@@ -720,6 +720,7 @@ fn load_bitmap_from_path(path: &Path) -> Option<Bitmap> {
 struct CredentialStore;
 
 impl CredentialStore {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn service(channel_id: &str) -> String {
         format!("ai.lumen.workbench/{channel_id}")
     }
@@ -755,6 +756,7 @@ impl CredentialStore {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
+            let _ = channel_id;
             None
         }
     }
@@ -5759,7 +5761,9 @@ impl Workbench {
 
     fn local_redraw_has_selection(&self) -> bool {
         self.local_redraw_mask_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[3] == 0)
     }
 

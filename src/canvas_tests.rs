@@ -176,7 +176,9 @@ fn local_redraw_brush_and_eraser_update_the_transparent_mask() {
     assert!(app.local_redraw_has_selection());
     assert!(
         app.local_redraw_mask_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|pixel| pixel[3] == 0)
     );
 
@@ -185,7 +187,9 @@ fn local_redraw_brush_and_eraser_update_the_transparent_mask() {
     assert!(!app.local_redraw_has_selection());
     assert!(
         app.local_redraw_mask_rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .all(|pixel| pixel[3] == 255)
     );
 

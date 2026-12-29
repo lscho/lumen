@@ -834,14 +834,17 @@ fn canvas_page_uses_shared_topbar_navigation_and_opens_settings_window() {
     test.frame();
     test.frame();
 
-    test.click((110.0, 104.0));
+    // 点击画布右侧空白处保持当前画布页（避开随字体宽度变化的左上角项目工具栏）。
+    test.click((1200.0, 800.0));
     assert!(test.app.page == Page::Canvas);
     assert!(!test.app.show_settings);
 
-    test.click((205.0, 35.0));
+    // 顶栏文字按钮按可访问标签点击，避免不同平台字体度量差异导致坐标偏移。
+    let win = cpui::Window::MAIN;
+    test.click_label(win, "工作台");
     assert!(test.app.page == Page::Studio);
     test.frame();
-    test.click((312.0, 35.0));
+    test.click_label(win, "无限画布");
     assert!(test.app.page == Page::Projects);
     test.frame();
 

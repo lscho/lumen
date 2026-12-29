@@ -1,7 +1,0 @@
-{
-  "cpui_version": "0.2.0",
-  "cpui_icons_version": "0.2.0",
-  "source_docs": "https://github.com/DEEIX-AI/cpui/tree/v0.2.0/docs",
-  "source_crate": "https://crates.io/crates/cpui/0.2.0",
-  "generated_by": "scripts/sync_cpui_docs.py"
-}

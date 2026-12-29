@@ -238,7 +238,8 @@ jobs:
         if: matrix.package == 'macos'
         shell: bash
         env:
-          APPLE_API_KEY: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_API_KEY || '' }}
+          REQUIRE_NOTARIZATION: ${{ needs.prepare.outputs.is-release == 'true' && '1' || '0' }}
+          APPLE_API_KEY: ${{ needs.prepare.outputs.is-release == 'true' && vars.APPLE_API_KEY || '' }}
           APPLE_API_ISSUER: ${{ needs.prepare.outputs.is-release == 'true' && vars.APPLE_API_ISSUER || '' }}
           APPLE_API_KEY_P8: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_API_KEY_P8 || '' }}
           APPLE_ID: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_ID || '' }}

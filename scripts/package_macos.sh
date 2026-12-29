@@ -147,6 +147,11 @@ if [[ "$sign_identity" != "-" ]] && {
   notary_enabled=1
 fi
 
+if [[ "${REQUIRE_NOTARIZATION:-0}" == "1" && "$notary_enabled" != "1" ]]; then
+  echo "正式 Release 要求 Apple 公证，但公证凭据不完整（notarized=0）。请检查 APPLE_API_KEY / APPLE_API_ISSUER / APPLE_API_KEY_P8。" >&2
+  exit 1
+fi
+
 # Notarize and staple the .app, then rebuild containers from the stapled bundle.
 if [[ "$notary_enabled" == "1" ]]; then
   notary_app_zip="$workdir/Lumen-notary.zip"

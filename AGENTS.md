@@ -44,7 +44,7 @@ CPUI_TRACE=1 cargo run --release --offline
 
 ## 本地 CPUI 文档缓存（`docs/cpui/`，对应 0.2.0）
 
-`docs/cpui/` 已缓存完整的中英文官方指南、API 速查索引、全部带 rustdoc 注释的 0.2.0 源码、官方示例和图标清单，离线可查，**优先于任何网络来源**：
+`docs/cpui/` 已缓存完整的中英文官方指南、API 速查索引、全部带 rustdoc 注释的 0.2.0 源码、官方示例和图标清单，离线可查，**优先于任何网络来源**。该目录由 `scripts/sync_cpui_docs.py` 本地生成并已加入 `.gitignore`，不纳入 git 索引：
 
 | 文件/目录 | 用途与查阅时机 |
 |---|---|

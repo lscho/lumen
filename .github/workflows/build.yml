@@ -1,27 +1,49 @@
-name: Build Lumen
+name: Build and Release Lumen
 
 on:
   push:
+    branches: [main]
     tags:
-      - "v*"
+      - "v*.*.*"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      retry_tag:
+        description: "重发已有未公开草稿标签（如 v0.2.0）；留空则为演练构建（用临时密钥测签名，不发布 Release）"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
+concurrency:
+  group: lumen-build-${{ inputs.retry_tag || github.ref_name }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && inputs.retry_tag == '' }}
+
 env:
   CARGO_INCREMENTAL: 0
+  MACOSX_DEPLOYMENT_TARGET: "13.0"
 
 jobs:
   checks:
-    name: Format, test and lint
+    name: Format, test, lint and update-signing tests
     runs-on: ubuntu-latest
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Check compilation
@@ -30,78 +52,377 @@ jobs:
         run: cargo test --locked
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test update signing helpers
+        run: node --test scripts/update_signing.test.mjs
+      - name: Cross-check Node signing with Rust verifier
+        run: bash scripts/verify_cross_signing.sh
+
+  prepare:
+    name: Validate tag, version and source
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release-tag: ${{ steps.meta.outputs.release-tag }}
+      is-release: ${{ steps.meta.outputs.is-release }}
+      is-prerelease: ${{ steps.meta.outputs.is-prerelease }}
+      source-sha: ${{ steps.meta.outputs.source-sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Validate release context
+        id: meta
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RETRY_TAG: ${{ inputs.retry_tag }}
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(node -e 'const m=/^version = "([^"]+)"$/m.exec(require("fs").readFileSync("Cargo.toml","utf8")); if(!m) process.exit(1); process.stdout.write(m[1]);')"
+          VERSION="$CARGO_VERSION"
+          RELEASE_TAG=""
+          IS_RELEASE="false"
+          SOURCE_SHA="$GITHUB_SHA"
+          TAG_RE='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            RELEASE_TAG="$REF_NAME"
+            if [[ ! "$RELEASE_TAG" =~ $TAG_RE ]]; then
+              echo "::error::发布标签格式不正确（应为 vX.Y.Z 或 vX.Y.Z-beta.N）：$RELEASE_TAG"
+              exit 1
+            fi
+            VERSION="${RELEASE_TAG#v}"
+            if [[ "$VERSION" != "$CARGO_VERSION" ]]; then
+              echo "::error::标签 $RELEASE_TAG 与 Cargo.toml 的 version ($CARGO_VERSION) 不一致。请先更新 Cargo.toml version 再提交、打标签。"
+              exit 1
+            fi
+            git fetch --no-tags origin main
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD; then
+              echo "::error::标签 $RELEASE_TAG 指向的提交不在 main 分支历史中，拒绝发布。"
+              exit 1
+            fi
+            if [[ "$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")" != "$GITHUB_SHA" ]]; then
+              echo "::error::标签 $RELEASE_TAG 在构建期间发生了移动，拒绝发布。"
+              exit 1
+            fi
+            IS_RELEASE="true"
+          elif [[ -n "$RETRY_TAG" ]]; then
+            RELEASE_TAG="$RETRY_TAG"
+            if [[ ! "$RELEASE_TAG" =~ $TAG_RE ]]; then
+              echo "::error::retry_tag 格式不正确：$RELEASE_TAG"
+              exit 1
+            fi
+            git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+            SOURCE_SHA="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
+            TAG_CARGO_VERSION="$(git show "$SOURCE_SHA:Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p' | head -1)"
+            if "v$TAG_CARGO_VERSION" != "$RELEASE_TAG"; then
+              echo "::error::标签 $RELEASE_TAG 对应提交中的 Cargo.toml 版本 ($TAG_CARGO_VERSION) 与标签不一致。"
+              exit 1
+            fi
+            VERSION="$TAG_CARGO_VERSION"
+            IS_RELEASE="true"
+          fi
+
+          IS_PRERELEASE="false"
+          [[ "$VERSION" == *-* ]] && IS_PRERELEASE="true"
+          {
+            echo "version=$VERSION"
+            echo "release-tag=$RELEASE_TAG"
+            echo "is-release=$IS_RELEASE"
+            echo "is-prerelease=$IS_PRERELEASE"
+            echo "source-sha=$SOURCE_SHA"
+          } >> "$GITHUB_OUTPUT"
+          echo "Lumen $VERSION (is-release=$IS_RELEASE, source=$SOURCE_SHA)" >> "$GITHUB_STEP_SUMMARY"
 
   packages:
     name: Build ${{ matrix.name }}
-    needs: checks
+    needs: [checks, prepare]
+    if: needs.prepare.result == 'success'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: macOS arm64
-            os: macos-14
+          - key: macos-aarch64
+            name: macOS arm64
+            os: macos-15
             target: aarch64-apple-darwin
             package: macos
-          - name: macOS Intel
-            os: macos-13
+          - key: macos-x86_64
+            name: macOS Intel
+            os: macos-15
             target: x86_64-apple-darwin
             package: macos
-          - name: Windows x64
+          - key: windows-x86_64
+            name: Windows x64
             os: windows-2022
             target: x86_64-pc-windows-msvc
             package: windows
-          - name: Linux x64
+          - key: linux-x86_64
+            name: Linux x64
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             package: linux
-    runs-on: ${{ matrix.os }}
+    env:
+      UPDATE_CHANNEL_URL: https://github.com/${{ github.repository }}/releases/latest/download
     steps:
-      - name: Check out source
+      - name: Check out immutable source
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.key }}
+
+      - name: Import Apple Developer ID certificate (optional)
+        if: matrix.package == 'macos' && needs.prepare.outputs.is-release == 'true'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ vars.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$APPLE_CERTIFICATE" || -z "$APPLE_CERTIFICATE_PASSWORD" || -z "$APPLE_SIGNING_IDENTITY" ]]; then
+            echo "Apple Developer ID 凭据未配置完整，本次使用 ad-hoc 签名（不公证）。"
+            exit 0
+          fi
+          EXISTING="$(security list-keychains -d user | tr -d '"' | tr '\n' ' ')"
+          KEYCHAIN="$RUNNER_TEMP/lumen-signing.keychain-db"
+          KP="$(openssl rand -hex 16)"
+          security create-keychain -p "$KP" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KP" "$KEYCHAIN"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/lumen-cert.p12" 2>/dev/null \
+            || printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/lumen-cert.p12"
+          security import "$RUNNER_TEMP/lumen-cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12
+          rm -f "$RUNNER_TEMP/lumen-cert.p12"
+          # shellcheck disable=SC2086
+          security list-keychains -d user -s "$KEYCHAIN" $EXISTING
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KP" "$KEYCHAIN" >/dev/null
+          echo "SIGN_IDENTITY=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_ENV"
+          echo "已导入 Developer ID 证书并启用 $APPLE_SIGNING_IDENTITY"
+
       - name: Build release binary
+        if: matrix.package != 'linux'
+        shell: bash
         run: cargo build --release --locked --target "${{ matrix.target }}"
-      - name: Package macOS application
+
+      - name: Build Linux release binary on glibc 2.28 baseline
+        if: matrix.package == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add "${{ matrix.target }}"
+          cargo fetch --locked --target "${{ matrix.target }}"
+          bash scripts/linux/baseline.sh "${{ matrix.target }}" cargo build --release --locked --offline --target "${{ matrix.target }}"
+
+      - name: Package macOS app, ZIP and DMG
         if: matrix.package == 'macos'
+        shell: bash
+        env:
+          APPLE_API_KEY: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_API_KEY || '' }}
+          APPLE_API_ISSUER: ${{ needs.prepare.outputs.is-release == 'true' && vars.APPLE_API_ISSUER || '' }}
+          APPLE_API_KEY_P8: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_API_KEY_P8 || '' }}
+          APPLE_ID: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ needs.prepare.outputs.is-release == 'true' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ needs.prepare.outputs.is-release == 'true' && vars.APPLE_TEAM_ID || '' }}
         run: bash scripts/package_macos.sh "${{ matrix.target }}"
-      - name: Package Windows archive
+
+      - name: Package Windows NSIS installer and portable zip
         if: matrix.package == 'windows'
         shell: pwsh
+        env:
+          REQUIRE_INSTALLER: "1"
         run: ./scripts/package_windows.ps1 -Target "${{ matrix.target }}"
-      - name: Package Linux archive
+
+      - name: Install Linux AppImage packaging helpers
         if: matrix.package == 'linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils patchelf squashfs-tools binutils
+
+      - name: Package Linux AppImage and deb
+        if: matrix.package == 'linux'
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash scripts/package_linux.sh "${{ matrix.target }}"
+
       - name: Upload packaged artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Lumen-${{ matrix.name }}
+          name: release-assets-${{ matrix.key }}
           path: |
             target/${{ matrix.target }}/release/bundle/*.zip
             target/${{ matrix.target }}/release/bundle/*.dmg
-            target/${{ matrix.target }}/release/bundle/*.tar.gz
+            target/${{ matrix.target }}/release/bundle/*-setup.exe
+            target/${{ matrix.target }}/release/bundle/*.AppImage
+            target/${{ matrix.target }}/release/bundle/*.deb
           if-no-files-found: error
           compression-level: 0
 
-  release:
-    name: Publish GitHub release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: packages
+  sign:
+    name: Sign update packages and feeds
+    needs: [prepare, packages]
+    if: needs.prepare.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: dist-input
+          merge-multiple: true
+
+      - name: Sign with pinned UPDATE_PRIVATE_KEY (release)
+        if: needs.prepare.outputs.is-release == 'true'
+        shell: bash
+        env:
+          UPDATE_PRIVATE_KEY: ${{ secrets.UPDATE_PRIVATE_KEY }}
+          LUMEN_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${UPDATE_PRIVATE_KEY:-}" ]; then
+            echo "::error::未配置 Secret UPDATE_PRIVATE_KEY。请在仓库 Settings → Secrets and variables → Actions 添加（32 字节 Ed25519 种子的 Base64），详见 README「自动更新与签名密钥」。"
+            exit 1
+          fi
+          node scripts/sign_updates.mjs --input dist-input --output dist \
+            --version "${{ needs.prepare.outputs.version }}" --repo "${{ github.repository }}"
+
+      - name: Sign with ephemeral test key (rehearsal, never publishes)
+        if: needs.prepare.outputs.is-release != 'true'
+        shell: bash
+        env:
+          LUMEN_UPDATE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          node scripts/sign_updates.mjs --input dist-input --output dist \
+            --version "${{ needs.prepare.outputs.version }}" --repo "${{ github.repository }}" \
+            --ephemeral-key
+
+      - name: Verify SHA256SUMS
+        shell: bash
+        run: cd dist && sha256sum -c SHA256SUMS
+
+      - name: Upload signed release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-final
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Assemble draft and publish GitHub Release
+    needs: [prepare, sign]
+    if: needs.prepare.outputs.is-release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download packaged artifacts
+      - name: Check out source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.source-sha }}
+          persist-credentials: false
+      - name: Download signed release assets
         uses: actions/download-artifact@v4
         with:
-          pattern: Lumen-*
+          pattern: release-final
           path: dist
           merge-multiple: true
-      - name: Publish release assets
+
+      - name: Verify expected files and immutable release state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum -c SHA256SUMS
+          EXPECTED=(
+            "Lumen-$VERSION-macos-arm64.dmg"
+            "Lumen-$VERSION-macos-arm64.zip"
+            "Lumen-$VERSION-macos-x64.dmg"
+            "Lumen-$VERSION-macos-x64.zip"
+            "Lumen-$VERSION-windows-x64-setup.exe"
+            "Lumen-$VERSION-windows-x64-portable.zip"
+            "Lumen-$VERSION-linux-x86_64.AppImage"
+            "Lumen-$VERSION-linux-amd64.deb"
+            "appcast-macos-aarch64.xml"
+            "appcast-macos-x86_64.xml"
+            "appcast-windows-x86_64.xml"
+            "appcast-linux-x86_64.xml"
+            "SHA256SUMS"
+          )
+          printf '%s\n' "${EXPECTED[@]}" | sort > "$RUNNER_TEMP/expected-files.txt"
+          ls -1 | sort > "$RUNNER_TEMP/actual-files.txt"
+          if ! diff -u "$RUNNER_TEMP/expected-files.txt" "$RUNNER_TEMP/actual-files.txt"; then
+            echo "::error::Release 资产清单与预期不一致（缺失、多余或重名文件）。"
+            exit 1
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$REPO" --json isDraft --jq '.isDraft' > "$RUNNER_TEMP/draft-state" 2>/dev/null; then
+            if [[ "$(cat "$RUNNER_TEMP/draft-state")" != "true" ]]; then
+              echo "::error::Release $RELEASE_TAG 已公开发布，拒绝覆盖线上附件；请使用新版本号发版。"
+              exit 1
+            fi
+            echo "复用未公开的草稿 Release：$RELEASE_TAG"
+          else
+            echo "将创建新的草稿 Release：$RELEASE_TAG"
+          fi
+
+      - name: Upload to draft GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
+          tag_name: ${{ needs.prepare.outputs.release-tag }}
+          target_commitish: ${{ needs.prepare.outputs.source-sha }}
+          name: Lumen ${{ needs.prepare.outputs.version }}
+          draft: true
+          prerelease: ${{ needs.prepare.outputs.is-prerelease == 'true' }}
           generate_release_notes: true
+          overwrite_files: true
           files: dist/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify remote draft assets and publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release-tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          (cd dist && ls -1 | sort) > "$RUNNER_TEMP/local-expected.txt"
+          gh release view "$RELEASE_TAG" --repo "$REPO" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/remote-assets.txt"
+          diff -u "$RUNNER_TEMP/local-expected.txt" "$RUNNER_TEMP/remote-assets.txt"
+          gh release edit "$RELEASE_TAG" --repo "$REPO" --draft=false
+          echo "已公开发布 Release：$RELEASE_TAG"

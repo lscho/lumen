@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build a macOS .app, ICNS icon, ZIP and DMG from a release binary.
+# Build Lumen.app, ICNS icon, update-ready ZIP and DMG from a release binary.
+# Supports ad-hoc signing (default `-`) or Apple Developer ID signing (`SIGN_IDENTITY`) plus optional
+# notarization when APPLE_API_KEY/APPLE_API_ISSUER/APPLE_API_KEY_P8 (or APPLE_ID/APPLE_PASSWORD/APPLE_TEAM_ID) are set.
 set -euo pipefail
 
 target="${1:?Usage: package_macos.sh <target-triple>}"
@@ -7,8 +9,8 @@ root="$(cd "$(dirname "$0")/.." && pwd)"
 version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/Cargo.toml" | head -1)"
 
 case "$target" in
-  aarch64-apple-darwin) arch="arm64" ;;
-  x86_64-apple-darwin) arch="x64" ;;
+  aarch64-apple-darwin) arch="arm64"; expected_arch="arm64" ;;
+  x86_64-apple-darwin) arch="x64"; expected_arch="x86_64" ;;
   *) echo "Unsupported macOS target: $target" >&2; exit 2 ;;
 esac
 
@@ -25,7 +27,25 @@ zip="$bundle_root/Lumen-$version-macos-$arch.zip"
 dmg="$bundle_root/Lumen-$version-macos-$arch.dmg"
 
 [[ -x "$binary" ]] || { echo "Missing release binary: $binary" >&2; exit 1; }
-rm -rf "$app" "$iconset" "$zip" "$dmg"
+
+# Verify binary architecture and minimum macOS deployment target (13.0).
+archs="$(lipo -archs "$binary")"
+[[ " $archs " == *" $expected_arch "* ]] || { echo "Binary archs '$archs' do not contain expected $expected_arch" >&2; exit 1; }
+if command -v vtool >/dev/null; then
+  minos="$(vtool -show-build "$binary" 2>/dev/null | awk '/minos/ {print $2; exit}')"
+  if [[ -n "$minos" ]]; then
+    awk -v have="$minos" -v max="13.0" 'BEGIN {
+      split(have, h, "."); split(max, m, ".");
+      if (h[1] > m[1] || (h[1] == m[1] && h[2] > m[2])) {
+        printf "Binary requires macOS %s, above 13.0 (set MACOSX_DEPLOYMENT_TARGET=13.0 during cargo build)\n", have > "/dev/stderr";
+        exit 1;
+      }
+    }' || exit 1
+    echo "Binary minimum macOS version: $minos"
+  fi
+fi
+
+rm -rf "$app" "$iconset" "$zip" "$dmg" "$bundle_root/dmg"
 mkdir -p "$app/Contents/MacOS" "$resources" "$iconset" "$bundle_root/dmg"
 
 copy_icon_size() {
@@ -53,6 +73,9 @@ fi
 
 cp "$binary" "$app/Contents/MacOS/Lumen"
 chmod 755 "$app/Contents/MacOS/Lumen"
+update_public_key="${UPDATE_PUBLIC_KEY:-$(cat "$root/release/updates.pub" 2>/dev/null || true)}"
+update_public_key="$(printf '%s' "$update_public_key" | tr -d '[:space:]')"
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -65,23 +88,79 @@ cat > "$app/Contents/Info.plist" <<PLIST
 <key>CFBundleExecutable</key><string>Lumen</string>
 <key>CFBundleIconFile</key><string>Lumen.icns</string>
 <key>CFBundlePackageType</key><string>APPL</string>
-<key>CFBundleDevelopmentRegion</key><string>en</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>LumenUpdatePublicKey</key><string>$update_public_key</string>
 </dict></plist>
 PLIST
 
 cp "$root/assets/lumen-logo.png" "$resources/lumen-logo.png"
+[[ -f "$root/LICENSE" ]] && cp "$root/LICENSE" "$resources/LICENSE"
 printf 'Lumen %s\n' "$version" > "$resources/README.txt"
+plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 sign_identity="${SIGN_IDENTITY:--}"
-codesign --force --deep --sign "$sign_identity" "$app"
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+sign_args=(--force --deep --sign "$sign_identity")
+if [[ "$sign_identity" != "-" ]]; then
+  sign_args=(--force --options runtime --timestamp --sign "$sign_identity")
+fi
+codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
-ditto --keepParent --norsrc -c -k "$app" "$zip"
-if ! hdiutil create -volname "Lumen" -srcfolder "$app" -ov -format UDZO "$dmg" >/dev/null; then
-  echo "hdiutil could not create a DMG on this host; the ZIP and .app remain available" >&2
+
+# Build DMG.
+hdiutil create -volname "Lumen" -srcfolder "$app" -ov -format UDZO "$dmg" >/dev/null || {
+  echo "hdiutil could not create a DMG on this host" >&2
+  [[ "${CI:-}" == "true" ]] && exit 1
+}
+
+notarize_artifact() {
+  local file="$1"
+  local label="$2"
+  echo "Submitting $label for notarization..."
+  if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8:-}" ]]; then
+    local key_path="$workdir/AuthKey_${APPLE_API_KEY}.p8"
+    printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$key_path" 2>/dev/null \
+      || printf '%s' "$APPLE_API_KEY_P8" | base64 -D > "$key_path"
+    chmod 600 "$key_path"
+    xcrun notarytool submit "$file" --key "$key_path" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
+  elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+    xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+  else
+    return 1
+  fi
+}
+
+notary_enabled=0
+if [[ "$sign_identity" != "-" ]] && {
+  [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8:-}" ]] ||
+  [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]
+}; then
+  notary_enabled=1
 fi
 
-echo "Created $app"
+# Notarize and staple the .app, then rebuild containers from the stapled bundle.
+if [[ "$notary_enabled" == "1" ]]; then
+  notary_app_zip="$workdir/Lumen-notary.zip"
+  ditto --keepParent -c -k "$app" "$notary_app_zip"
+  notarize_artifact "$notary_app_zip" "Lumen.app"
+  xcrun stapler staple "$app"
+  codesign --verify --deep --strict "$app"
+  spctl --assess --type execute --verbose "$app"
+  rm -f "$dmg"
+  hdiutil create -volname "Lumen" -srcfolder "$app" -ov -format UDZO "$dmg" >/dev/null
+  codesign --force --options runtime --timestamp --sign "$sign_identity" "$dmg"
+  codesign --verify "$dmg"
+  notarize_artifact "$dmg" "DMG"
+  xcrun stapler staple "$dmg"
+fi
+
+# Update-ready ZIP created AFTER notarization/stapling so updates carry the stapled ticket too.
+ditto --keepParent --norsrc -c -k "$app" "$zip"
+
+echo "Created $app (sign identity: $sign_identity, notarized: $notary_enabled)"
 echo "Created $zip"
 [[ -f "$dmg" ]] && echo "Created $dmg"

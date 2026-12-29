@@ -12,6 +12,10 @@ pub struct ImageRequest {
     pub prompt: String,
     pub quantity: usize,
     pub size: String,
+    /// 画面比例（如 `"16:9"` 或 `"auto"`），Gemini 原生协议映射为 `imageConfig.aspectRatio`。
+    pub aspect_ratio: String,
+    /// 分辨率粒度（如 `"1K"`、`"2K"`、`"4K"`、`"8K"`），Gemini 原生协议映射为 `imageConfig.imageSize`。
+    pub image_size: String,
     pub quality: Option<String>,
     pub output_format: Option<String>,
     pub reference_png: Option<Vec<u8>>,
@@ -235,7 +239,7 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
     }
     let body = json!({
         "contents": [{ "parts": parts }],
-        "generationConfig": { "responseModalities": ["TEXT", "IMAGE"] }
+        "generationConfig": gemini_generation_config(&request.aspect_ratio, &request.image_size)
     });
     let mut results = Vec::new();
     for _ in 0..request.quantity.clamp(1, 4) {
@@ -337,6 +341,25 @@ fn normalize_size(size: &str) -> String {
     size.replace(' ', "").replace('×', "x")
 }
 
+/// 组装 Gemini 原生接口的 `generationConfig`，按比例与粒度输出 `imageConfig`。
+/// 比例为 `"auto"` 时省略 `aspectRatio`，由模型根据提示词或参考图自行决定画幅。
+fn gemini_generation_config(aspect_ratio: &str, image_size: &str) -> Value {
+    let mut image_config = serde_json::Map::new();
+    let aspect = aspect_ratio.trim();
+    if !aspect.is_empty() && aspect != "auto" {
+        image_config.insert("aspectRatio".into(), Value::String(aspect.to_string()));
+    }
+    let granularity = image_size.trim().to_ascii_uppercase();
+    if !granularity.is_empty() && granularity != "AUTO" {
+        image_config.insert("imageSize".into(), Value::String(granularity));
+    }
+    let mut config = json!({ "responseModalities": ["TEXT", "IMAGE"] });
+    if !image_config.is_empty() {
+        config["imageConfig"] = Value::Object(image_config);
+    }
+    config
+}
+
 pub fn image_mime_type(filename: &str) -> &'static str {
     match filename
         .rsplit_once('.')
@@ -402,6 +425,8 @@ mod tests {
             prompt: "局部修改".into(),
             quantity: 1,
             size: "1024x1024".into(),
+            aspect_ratio: "1:1".into(),
+            image_size: "1K".into(),
             quality: None,
             output_format: None,
             reference_png: Some(vec![1, 2, 3]),
@@ -414,5 +439,20 @@ mod tests {
             generate(request).unwrap_err(),
             "当前 Gemini 接口不支持局部蒙版重绘"
         );
+    }
+
+    #[test]
+    fn builds_gemini_image_config_from_ratio_and_granularity() {
+        let config = gemini_generation_config("16:9", "2k");
+        assert_eq!(config["responseModalities"], json!(["TEXT", "IMAGE"]));
+        assert_eq!(config["imageConfig"]["aspectRatio"], "16:9");
+        assert_eq!(config["imageConfig"]["imageSize"], "2K");
+
+        let auto_ratio = gemini_generation_config("auto", "4K");
+        assert!(auto_ratio["imageConfig"].get("aspectRatio").is_none());
+        assert_eq!(auto_ratio["imageConfig"]["imageSize"], "4K");
+
+        let all_auto = gemini_generation_config("auto", "");
+        assert!(all_auto.get("imageConfig").is_none());
     }
 }

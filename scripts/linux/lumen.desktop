@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Lumen
+Name[zh_CN]=Lumen AI 生图工作台
+Comment=Local-first AI image generation workbench
+Comment[zh_CN]=本地优先的 AI 生图工作台
+Exec=lumen
+Icon=lumen
+Type=Application
+Terminal=false
+Categories=Graphics;Photography;
+StartupNotify=true

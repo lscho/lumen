@@ -8,7 +8,7 @@
 - 主要代码：
   - `src/main.rs`：应用状态、所有界面与交互逻辑、画布、本地 SQLite 存储（单文件较大，改动时保持现有组织方式，非必要不做大规模格式化）。
   - `src/api.rs`：OpenAI Images / Gemini / 兼容中转站接口请求。
-  - `design/`：界面设计规范（`DESIGN_SPEC.md`、`DESIGN_HANDOFF.md`），UI 视觉调整前先对照。
+  - `LICENSE`：Apache License 2.0 开源协议。
   - `scripts/`：macOS / Windows / Linux 打包脚本。
 
 ## 构建与自检命令
@@ -75,7 +75,7 @@ rg "pub fn (button|select)\b" docs/cpui/src/ docs/cpui/API_INDEX.md
 rg -n "pub fn rounded" docs/cpui/src/style.rs
 
 # 在 src/main.rs 里找项目已有的实现模式（最贴近本项目的写法）
-rg -n "ui\.dialog|open_dialog|show_file_dialog" src/main.rs
+rg -n "ui\.open_window|show_file_dialog" src/main.rs
 ```
 
 ## 0.2.0 关键编码约定（与常见前端/CSS 直觉不同的地方）
@@ -88,15 +88,22 @@ rg -n "ui\.dialog|open_dialog|show_file_dialog" src/main.rs
    - 容器：`ui.row()`、`ui.column()`、`ui.card()`、`ui.scroll()`、`ui.grid(最小列宽)`、`ui.grid_cols(n)`、`ui.stack()`、`ui.flow()`。
      容器支持 `.p(16)`、`.px(16).py(8)`、`.gap(8)`、`.justify_end()`、`.items_center()`、`.w_fill()` 等，并用 `.children(|ui| { ... })` 放子组件。
    - 叶子组件（按钮、文字、输入框等返回 `Element`）：链式调组件专有方法 + `.m()` / `.mt()` 等**外边距**；需要内边距、底色或圆角包裹时，**在外层套一个 `ui.row()` / `ui.column()`**。
-3. **弹窗与对话框是 ID 驱动的**：
-   - `ui.dialog("key").title("设置").children(|ui| { ... });`，配合 `ui.open_dialog("key")`、`ui.close_dialog("key")`、`ui.is_dialog_open("key")`。
-   - 参考 `src/main.rs` 中 `self.show_key_dialog && !ui.is_dialog_open("key")` 的状态同步模式，避免开关抖动。
+3. **弹窗红线：所有弹窗一律使用系统原生窗口，禁止右上角自绘关闭按钮，所有删除必须二次确认**（项目强制规范，禁止回退）：
+   - **禁止**使用 `ui.dialog` / `ui.alert_dialog` / `ui.overlay` 实现模态弹窗或确认框，也**禁止**自绘“假红绿灯”或在弹窗内容右上角放 `X` 关闭按钮。所有弹窗（设置、局部/整图重绘、新建/导入项目、模板添加/编辑、选择提示词模板、分类添加/编辑、API Key、原图预览、画布 AI、删除二次确认等）都是独立的操作系统原生窗口。
+   - **窗口 ID 与创建**：每个弹窗在 `src/main.rs` 中定义固定的 `xxx_window_id()`（`Window::named("lumen-...")`），加入 `secondary_window_ids()` 和 `Workbench::window_options()`（`Options::new("标题")`；需要时设 `.parent(父窗口)` 使其保持在父窗口上方并随父窗口关闭，独立工具窗不设 `parent` 以便黄灯独立最小化、绿灯独立全屏）。内容区根容器用 `ui.column().w_fill().h_fill().bg(...)` 铺满窗口（不要画浮层圆角卡片/遮罩），用 `ui.set_title(...)` 同步动态窗口标题。
+   - **开关与焦点生命周期**：
+     - 布尔标志（如 `show_local_redraw`、`category_form_open`）或状态项（`preview_item`、`pending_delete`）是唯一事实来源；业务代码只改标志或调用 `self.open_settings_window(ui)` 等入口。
+     - `App::ui` 每帧末尾统一调用 `self.sync_windows(ui)`（用 `ui.open_window` 打开尚未打开的窗口、消费 `raise_windows` 前置已打开窗口；切勿对已打开窗口每帧重复 `open_window`，否则会抢键盘焦点）。注意 CPUI 0.2.0 runner 在普通点击帧后**不会**调用 `App::update`（除非窗口发生关闭或收到唤醒），因此打开/前置窗口必须走帧内的 `sync_windows` / `ui.open_window`。
+     - `App::close_requested` 处理系统红灯/标题栏关闭并调用 `close_dialog_tree` 同步清回本窗口及子层状态，防止下一帧重开；窗口内部「取消」、保存成功、Esc 关闭时同样先调用 `self.close_dialog_tree(窗口ID)` 再 `ui.close_window()`。所有新增窗口内容必须在 `draw_secondary_window_for` 中分发。
+     - 关闭主窗口时会关闭全部弹窗窗口并退出应用；窗口各自有独立上下文与系统焦点，键盘输入和 Esc 天然按窗口隔离。
+     - **多弹窗共存红线（多层叠放）**：打开子层弹窗不得关闭或隐藏父层弹窗/主窗口（如：选择提示词模板 → 新建模板 → 添加分类可多至四层同时显示）。父子关系统一由 `Workbench::dialog_parent(id)` 决定（`.parent`、定位、`window_should_be_open`、关闭级联共用），子窗口相对父窗口错层定位（`window_geometry` 记录位置，`window_options` 叠加偏移并限制在 `work_area` 内）。子弹窗不会脱离父弹窗单独存在（`window_should_be_open` 递归检查父窗口）。内部主动关窗（Esc / 取消 / 保存 / 选择填入）必须先调用 `self.close_dialog_tree(窗口ID)` 清掉本窗口及所有子层状态，再 `ui.close_window()`（CPUI 的 `ui.close_window` 级联销毁子窗口时不会回调 `close_requested`，只清自身布尔状态会导致子窗口被 `sync_windows`/`reconcile_windows` 重新打开成孤儿窗口）。
+   - **删除二次确认红线**：任何实体删除（提示词分类、提示词模板、接口配置、画布选中节点，以及后续新增的任何删除类操作）**严禁直接执行删除逻辑**，必须先调用 `self.request_delete(DeleteTarget::...)` 打开原生「确认删除」窗口（`confirm_dialog_window_id()`），展示后果说明并由「取消 / 确认删除」（支持 Esc 取消、Enter 确认）二次确认后，才允许在 `perform_pending_delete` 中执行实际删除。新增删除类型时必须扩展 `DeleteTarget`、`confirm_delete_details` 和 `perform_pending_delete`。
 4. **自绘画布**：`ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| { ... })`，画笔方法见 `docs/cpui/src/ui/painter.rs`（`p.rect`、`p.rounded`、`p.line`、`p.circle`、`p.icon`、`p.text(font, (x, y), text, color)`、`p.size()`、`p.opaque()`），`p.response()` 取交互区域结果。项目无限画布已有完整实现，优先复用其坐标变换与绘制模式。
 5. **视觉风格一致性（Lumen 深色专业风）**：
    - 沿用 `src/main.rs` 顶部调色板常量：`BG`(`#111216`)、`SURFACE`(`#1B1C22`)、`PANEL`(`#22232A`)、`MUTED`(`#2C2D35`)、`BORDER`(`#363842`)、`ACCENT`(`#A99BFF`)、`TEXT`(`#F2F2F5`)、`SUBTEXT`(`#A4A5B0`)、`GREEN`(`#64D5A2`)。
    - 不要在深色界面里混入 CPUI 默认浅色主题色；容器背景用 `.bg(Color)` / `.bg_surface()` / `.bg_muted()`，文字颜色用 `.text_color(Color)`，或沿用项目已有的样式辅助函数。字号使用项目现有的 `cpui::Font::ui(...)` / `.text_sm()` 体系。
    - 界面文案使用简体中文；应用已在 `main()` 中设置 `.locale(cpui::Locale::zh_cn())`。
-   - UI 视觉布局改动前，先查看 `design/DESIGN_SPEC.md` 和 `design/DESIGN_HANDOFF.md` 中的规范。
+   - UI 视觉布局改动前，先对照 `src/main.rs` 顶部调色板常量与既有页面的样式、间距和字号保持一致。
 
 ## 缓存维护
 

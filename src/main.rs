@@ -1,6 +1,8 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![allow(clippy::too_many_lines)]
 
 mod api;
+mod updates;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -12,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use cpui::{
-    App, Appearance, Bitmap, Color, ColorStop, FileDialog, GradientShape, IconName, Key, Options,
-    Place, Rect, Shortcut, Sizing, Theme, Ui,
+    App, Appearance, Bitmap, Color, FileDialog, IconName, Key, Options, Rect, Shortcut, Sizing,
+    Theme, Ui,
 };
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -43,6 +45,8 @@ struct Channel {
     enabled: bool,
     #[serde(default)]
     protocol: String,
+    #[serde(default = "default_channel_granularities")]
+    granularities: Vec<String>,
 }
 
 impl Channel {
@@ -57,6 +61,50 @@ impl Channel {
             &self.protocol
         }
     }
+
+    /// 该接口支持的清晰度粒度，按 `1K → 2K → 4K → 8K` 顺序去重并保证非空。
+    fn supported_granularities(&self) -> Vec<String> {
+        sanitize_granularities(&self.granularities)
+    }
+}
+
+const GRANULARITY_OPTIONS: [&str; 4] = ["1K", "2K", "4K", "8K"];
+const RATIO_PRESETS: [&str; 9] = [
+    "1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "21:9", "9:21",
+];
+
+/// 旧配置未记录粒度时默认保留全部四档，避免升级后原有选项消失。
+fn default_channel_granularities() -> Vec<String> {
+    GRANULARITY_OPTIONS
+        .iter()
+        .map(|value| (*value).to_string())
+        .collect()
+}
+
+/// 新增接口表单按协议预选常用粒度，用户可自由勾选/取消。
+fn default_interface_granularities(protocol: &str) -> Vec<String> {
+    let selected: &[&str] = if protocol == "gemini_native" {
+        &["1K", "2K", "4K"]
+    } else {
+        &["1K", "2K"]
+    };
+    selected.iter().map(|value| (*value).to_string()).collect()
+}
+
+fn sanitize_granularities(values: &[String]) -> Vec<String> {
+    let mut result: Vec<String> = GRANULARITY_OPTIONS
+        .iter()
+        .filter(|option| {
+            values
+                .iter()
+                .any(|value| value.trim().eq_ignore_ascii_case(option))
+        })
+        .map(|value| (*value).to_string())
+        .collect();
+    if result.is_empty() {
+        result.push("1K".into());
+    }
+    result
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,18 +113,18 @@ struct PromptTemplate {
     name: String,
     prompt: String,
     category: String,
-    variables: Vec<String>,
-    model: String,
-    size: String,
-    #[serde(default)]
-    favorite: bool,
 }
+
+const ALL_TEMPLATES_CATEGORY: &str = "全部模板";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppState {
     #[serde(default)]
     channels: Vec<Channel>,
+    #[serde(default)]
     templates: Vec<PromptTemplate>,
+    #[serde(default)]
+    prompt_categories: Vec<String>,
     last_prompt: String,
     last_model: String,
     last_size: String,
@@ -99,20 +147,207 @@ struct AppState {
     last_quality: String,
     #[serde(default = "default_output_format")]
     last_output_format: String,
-    #[serde(default = "default_custom_width")]
-    last_custom_width: String,
-    #[serde(default = "default_custom_height")]
-    last_custom_height: String,
+    #[serde(default = "default_custom_ratio_part", alias = "last_custom_width")]
+    last_custom_ratio_w: String,
+    #[serde(default = "default_custom_ratio_part", alias = "last_custom_height")]
+    last_custom_ratio_h: String,
     #[serde(default = "default_custom_quantity")]
     last_custom_quantity: String,
     #[serde(default = "default_generation_mode")]
     last_generation_mode: i32,
     #[serde(default)]
     asset_order: Vec<String>,
+    #[serde(default)]
+    canvas_projects: Vec<CanvasProjectEntry>,
+    #[serde(default = "default_auto_check_update")]
+    auto_check_update: bool,
+}
+
+fn default_auto_check_update() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateUiAction {
+    Check,
+    Install,
+    Restart,
+    OpenPage,
+    None,
+}
+
+/// 返回「关于 → 软件更新」右侧主按钮的（动作、是否可用、文案）。
+fn update_ui_action(
+    state: &updates::UpdateState,
+    can_install: bool,
+) -> (UpdateUiAction, bool, &'static str) {
+    match state {
+        updates::UpdateState::Off => (UpdateUiAction::OpenPage, true, "前往下载"),
+        updates::UpdateState::Idle | updates::UpdateState::Latest => {
+            (UpdateUiAction::Check, true, "检查更新")
+        }
+        updates::UpdateState::Checking => (UpdateUiAction::None, false, "正在检查…"),
+        updates::UpdateState::Found { .. } if can_install => {
+            (UpdateUiAction::Install, true, "立即更新")
+        }
+        updates::UpdateState::Found { .. } => (UpdateUiAction::OpenPage, true, "前往下载"),
+        updates::UpdateState::Downloading { .. } => (UpdateUiAction::None, false, "正在下载"),
+        updates::UpdateState::Ready { .. } if can_install => {
+            (UpdateUiAction::Restart, true, "重启并安装")
+        }
+        updates::UpdateState::Ready { .. } => (UpdateUiAction::OpenPage, true, "前往下载"),
+        updates::UpdateState::Failed(_) => (UpdateUiAction::Check, true, "重试检查"),
+        updates::UpdateState::InstallFailed(_) if can_install => {
+            (UpdateUiAction::Install, true, "重试安装")
+        }
+        updates::UpdateState::InstallFailed(_) => (UpdateUiAction::OpenPage, true, "前往下载"),
+    }
+}
+
+const PROJECT_FILE_NAME: &str = "project.json";
+const PROJECT_FORMAT: &str = "lumen-canvas-project-v1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CanvasProjectEntry {
+    id: String,
+    name: String,
+    dir: String,
+    updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CanvasProjectFile {
+    #[serde(default = "default_project_format")]
+    format: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    created_at: String,
+    #[serde(default, alias = "exported_at")]
+    updated_at: String,
+    #[serde(default)]
+    prompt: String,
+    #[serde(alias = "canvas_scene", default = "empty_canvas_scene")]
+    scene: CanvasScene,
+    #[serde(default)]
+    assets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveCanvasProject {
+    id: String,
+    name: String,
+    dir: PathBuf,
+    created_at: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectFormMode {
+    Create,
+    Import,
+}
+
+fn default_project_format() -> String {
+    PROJECT_FORMAT.into()
+}
+
+fn empty_canvas_scene() -> CanvasScene {
+    CanvasScene {
+        nodes: Vec::new(),
+        selected: 0,
+        selected_ids: Vec::new(),
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+    }
+}
+
+fn format_project_date(raw: &str) -> String {
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return parsed
+            .with_timezone(&chrono::Local)
+            .format("%Y年%-m月%-d日")
+            .to_string();
+    }
+    raw.chars().take(10).collect()
+}
+
+fn is_safe_relative_asset(rel: &str) -> bool {
+    let path = Path::new(rel);
+    !path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
+}
+
+fn write_project_file(dir: &Path, file: &CanvasProjectFile) -> Result<(), String> {
+    let json =
+        serde_json::to_vec_pretty(file).map_err(|error| format!("项目信息序列化失败：{error}"))?;
+    let target = dir.join(PROJECT_FILE_NAME);
+    let tmp = dir.join("project.json.tmp");
+    fs::write(&tmp, &json).map_err(|error| format!("无法写入项目文件：{error}"))?;
+    if fs::rename(&tmp, &target).is_err() {
+        fs::write(&target, &json).map_err(|error| format!("无法更新项目文件：{error}"))?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
+
+fn read_project_file(dir: &Path) -> Result<CanvasProjectFile, String> {
+    let path = dir.join(PROJECT_FILE_NAME);
+    let bytes = fs::read(&path)
+        .map_err(|_| format!("所选目录中未找到 {PROJECT_FILE_NAME}，不是有效的项目目录"))?;
+    serde_json::from_slice(&bytes)
+        .map_err(|error| format!("项目文件 {PROJECT_FILE_NAME} 格式无效：{error}"))
+}
+
+fn directory_is_empty(dir: &Path) -> Result<bool, String> {
+    if !dir.exists() {
+        return Err("所选目录不存在，请先创建文件夹或重新选择".into());
+    }
+    if !dir.is_dir() {
+        return Err("所选路径不是文件夹".into());
+    }
+    let mut entries = fs::read_dir(dir).map_err(|error| format!("无法读取目录内容：{error}"))?;
+    Ok(entries.next().is_none())
+}
+
+fn normalize_canvas_projects(state: &mut AppState) {
+    let mut seen = Vec::new();
+    state.canvas_projects.retain(|entry| {
+        let dir = entry.dir.trim();
+        !dir.is_empty() && !seen.iter().any(|existing: &String| existing == dir) && {
+            seen.push(dir.to_string());
+            true
+        }
+    });
 }
 
 fn default_aspect_ratio() -> String {
     "1:1".into()
+}
+
+fn normalize_prompt_categories(state: &mut AppState) {
+    let mut categories: Vec<String> = Vec::new();
+    for raw in std::mem::take(&mut state.prompt_categories) {
+        let name = raw.trim().to_string();
+        if !name.is_empty() && name != ALL_TEMPLATES_CATEGORY && !categories.contains(&name) {
+            categories.push(name);
+        }
+    }
+    for template in &mut state.templates {
+        template.category = template.category.trim().to_string();
+        if template.category.is_empty() || template.category == ALL_TEMPLATES_CATEGORY {
+            if let Some(first) = categories.first() {
+                template.category = first.clone();
+            } else {
+                template.category = "未分类".to_string();
+                categories.push(template.category.clone());
+            }
+        } else if !categories.contains(&template.category) {
+            categories.push(template.category.clone());
+        }
+    }
+    state.prompt_categories = categories;
 }
 
 fn default_resolution() -> String {
@@ -127,12 +362,8 @@ fn default_output_format() -> String {
     "png".into()
 }
 
-fn default_custom_width() -> String {
-    "1024".into()
-}
-
-fn default_custom_height() -> String {
-    "1024".into()
+fn default_custom_ratio_part() -> String {
+    "1".into()
 }
 
 fn default_custom_quantity() -> String {
@@ -140,7 +371,7 @@ fn default_custom_quantity() -> String {
 }
 
 fn default_generation_mode() -> i32 {
-    1
+    0
 }
 
 fn character_len_at(text: &str, byte_index: usize) -> usize {
@@ -149,31 +380,105 @@ fn character_len_at(text: &str, byte_index: usize) -> usize {
         .map_or(0, char::len_utf8)
 }
 
-fn dimensions_for_ratio_resolution(ratio: &str, resolution: &str) -> String {
-    let (ratio_width, ratio_height) = match ratio {
-        "3:4" => (3_u32, 4_u32),
-        "4:3" => (4, 3),
-        "9:16" => (9, 16),
-        "16:9" => (16, 9),
-        "2:3" => (2, 3),
-        "3:2" => (3, 2),
-        _ => (1, 1),
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let next = a % b;
+        a = b;
+        b = next;
+    }
+    a.max(1)
+}
+
+/// 读取自定义比例的两个正整数部分；输入中途为空或非法时回退为 1，避免尺寸计算中断。
+fn custom_ratio_pair(custom_w: &str, custom_h: &str) -> (u32, u32) {
+    let parse_part = |raw: &str| {
+        raw.trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite() && *value >= 1.0)
+            .map_or(1_u32, |value| value.round().clamp(1.0, 64.0) as u32)
+    };
+    (parse_part(custom_w), parse_part(custom_h))
+}
+
+/// 规范化自定义比例文本框内容（仅保留正整数，范围 1..=64）。
+fn normalize_custom_ratio_text(raw: &str) -> String {
+    custom_ratio_pair(raw, "1").0.to_string()
+}
+
+/// 迁移旧版本以像素值保存的自定义宽高（如 1536 × 1024）为约分后的比例（3:2）。
+fn migrate_custom_ratio_parts(raw_w: &str, raw_h: &str) -> (String, String) {
+    let w = raw_w.trim().parse::<u32>().ok().unwrap_or(1);
+    let h = raw_h.trim().parse::<u32>().ok().unwrap_or(1);
+    if w >= 64 && h >= 64 {
+        let divisor = gcd_u32(w, h);
+        let rw = (w / divisor).clamp(1, 64);
+        let rh = (h / divisor).clamp(1, 64);
+        return (rw.to_string(), rh.to_string());
+    }
+    (
+        normalize_custom_ratio_text(raw_w),
+        normalize_custom_ratio_text(raw_h),
+    )
+}
+
+/// 自定义比例约分后的 `"W:H"` 标签（用于比例摘要与 Gemini `aspectRatio`）。
+fn custom_ratio_label(custom_w: &str, custom_h: &str) -> String {
+    let (w, h) = custom_ratio_pair(custom_w, custom_h);
+    let divisor = gcd_u32(w, h);
+    format!("{}:{}", w / divisor, h / divisor)
+}
+
+/// 按画面比例与清晰度粒度计算实际像素尺寸，长边对齐 1024/2048/4096/8192 并向 16 取整。
+fn dimensions_for_ratio_resolution_custom(
+    ratio: &str,
+    custom_w: &str,
+    custom_h: &str,
+    resolution: &str,
+) -> String {
+    if ratio == "auto" {
+        return "auto".into();
+    }
+    let (ratio_width, ratio_height): (u32, u32) = if ratio == "custom" {
+        custom_ratio_pair(custom_w, custom_h)
+    } else {
+        match ratio {
+            "3:4" => (3, 4),
+            "4:3" => (4, 3),
+            "9:16" => (9, 16),
+            "16:9" => (16, 9),
+            "2:3" => (2, 3),
+            "3:2" => (3, 2),
+            "21:9" => (21, 9),
+            "9:21" => (9, 21),
+            _ => (1, 1),
+        }
     };
     let edge = match resolution {
-        "2K" => 2048_u32,
-        "4K" => 4096,
-        "8K" => 8192,
-        "max" => 1536,
-        _ => 1024,
+        "2K" => 2048.0_f64,
+        "4K" => 4096.0,
+        "8K" => 8192.0,
+        _ => 1024.0,
     };
-    let unit = 16_u32;
-    let scale = (edge / (unit * ratio_width.max(ratio_height))).max(1);
-    let width = ratio_width * unit * scale;
-    let height = ratio_height * unit * scale;
-    format!("{width}x{height}")
+    let long_px = ((edge / 16.0).round() as u32).max(1) * 16;
+    let short_ratio = ratio_width.min(ratio_height) as f64 / ratio_width.max(ratio_height) as f64;
+    let short_px = ((short_ratio * long_px as f64 / 16.0).round() as u32).max(1) * 16;
+    if ratio_width >= ratio_height {
+        format!("{long_px}x{short_px}")
+    } else {
+        format!("{short_px}x{long_px}")
+    }
+}
+
+fn ratio_icon_dims(ratio: &str) -> Option<(u32, u32)> {
+    let (w, h) = ratio.split_once(':')?;
+    Some((w.parse().ok()?, h.parse().ok()?))
 }
 
 fn aspect_ratio_from_size(size: &str) -> String {
+    if size.trim().eq_ignore_ascii_case("auto") {
+        return "auto".into();
+    }
     let normalized = size.replace(' ', "").replace('×', "x");
     let Some((width, height)) = normalized.split_once('x') else {
         return default_aspect_ratio();
@@ -181,66 +486,55 @@ fn aspect_ratio_from_size(size: &str) -> String {
     let (Ok(width), Ok(height)) = (width.parse::<u32>(), height.parse::<u32>()) else {
         return default_aspect_ratio();
     };
-    for (ratio, ratio_width, ratio_height) in [
-        ("1:1", 1_u32, 1_u32),
-        ("3:4", 3, 4),
-        ("4:3", 4, 3),
-        ("9:16", 9, 16),
-        ("16:9", 16, 9),
-        ("2:3", 2, 3),
-        ("3:2", 3, 2),
-    ] {
-        if width * ratio_height == height * ratio_width {
-            return ratio.into();
+    // 生成尺寸向 16px 取整后可能与精确比例略有偏差，按相对误差在 2.5% 内匹配最接近的预设比例。
+    let actual = width as f64 / height as f64;
+    let mut best: Option<(&str, f64)> = None;
+    for ratio in RATIO_PRESETS {
+        if let Some((rw, rh)) = ratio_icon_dims(ratio) {
+            let expected = rw as f64 / rh as f64;
+            let error = (actual - expected).abs() / expected;
+            if error <= 0.025 && best.is_none_or(|(_, min)| error < min) {
+                best = Some((ratio, error));
+            }
         }
     }
-    "custom".into()
+    best.map_or_else(|| "custom".into(), |(ratio, _)| ratio.into())
+}
+
+fn size_display_text(size: &str) -> String {
+    if size == "auto" {
+        "自动尺寸".into()
+    } else {
+        size.replace('x', " × ")
+    }
 }
 
 impl Default for AppState {
     fn default() -> Self {
         Self {
             channels: Vec::new(),
-            templates: vec![
-                PromptTemplate {
-                    id: "sunset".into(),
-                    name: "光影替换".into(),
-                    prompt: "把晴天改成 {目标天气}，保持灯塔和构图。".into(),
-                    category: "场景改图".into(),
-                    variables: vec!["目标天气".into()],
-                    model: "GPT Image".into(),
-                    size: "1536 × 1024".into(),
-                    favorite: true,
-                },
-                PromptTemplate {
-                    id: "editorial".into(),
-                    name: "杂志封面氛围".into(),
-                    prompt: "保持主体结构，改成 {视觉风格}，适合杂志封面。".into(),
-                    category: "风格模板".into(),
-                    variables: vec!["视觉风格".into()],
-                    model: "Gemini".into(),
-                    size: "1024 × 1024".into(),
-                    favorite: false,
-                },
-            ],
-            last_prompt: "把晴天改成日落，保持灯塔和构图。".into(),
+            templates: Vec::new(),
+            prompt_categories: Vec::new(),
+            last_prompt: String::new(),
             last_model: "GPT Image".into(),
-            last_size: "1536 × 1024".into(),
-            last_quantity: "4 张".into(),
+            last_size: "1024x1024".into(),
+            last_quantity: "1 张".into(),
             last_channel: String::new(),
             last_reference_path: String::new(),
-            last_reference_name: "海岸灯塔.png".into(),
+            last_reference_name: String::new(),
             last_reference_paths: Vec::new(),
             last_reference_names: Vec::new(),
             last_aspect_ratio: default_aspect_ratio(),
             last_resolution: default_resolution(),
             last_quality: default_quality(),
             last_output_format: default_output_format(),
-            last_custom_width: default_custom_width(),
-            last_custom_height: default_custom_height(),
+            last_custom_ratio_w: default_custom_ratio_part(),
+            last_custom_ratio_h: default_custom_ratio_part(),
             last_custom_quantity: default_custom_quantity(),
             last_generation_mode: default_generation_mode(),
             asset_order: Vec::new(),
+            canvas_projects: Vec::new(),
+            auto_check_update: default_auto_check_update(),
         }
     }
 }
@@ -270,6 +564,8 @@ impl Store {
             state.channels.clear();
             state.last_channel.clear();
         }
+        normalize_prompt_categories(&mut state);
+        normalize_canvas_projects(&mut state);
         let store = Self {
             root: dir,
             path,
@@ -286,43 +582,6 @@ impl Store {
                 let _ = fs::rename(tmp, &self.path);
             }
         }
-    }
-
-    fn ensure_demo_assets(&self) -> Vec<PathBuf> {
-        let assets_dir = self.root.join("assets");
-        let _ = fs::create_dir_all(&assets_dir);
-        let sources = [
-            (
-                "coast-A.png",
-                include_bytes!("../assets/coast-A.png").as_slice(),
-            ),
-            (
-                "coast-B.png",
-                include_bytes!("../assets/coast-B.png").as_slice(),
-            ),
-            (
-                "coast-C.png",
-                include_bytes!("../assets/coast-C.png").as_slice(),
-            ),
-            (
-                "coast-D.png",
-                include_bytes!("../assets/coast-D.png").as_slice(),
-            ),
-            (
-                "coast-reference.png",
-                include_bytes!("../assets/coast-reference.png").as_slice(),
-            ),
-        ];
-        sources
-            .iter()
-            .map(|(name, bytes)| {
-                let path = assets_dir.join(name);
-                if !path.exists() {
-                    let _ = fs::write(&path, bytes);
-                }
-                path
-            })
-            .collect()
     }
 
     fn load_assets(&self) -> Vec<PathBuf> {
@@ -938,13 +1197,19 @@ impl CanvasAi {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalRedrawMode {
+    Full,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalRedrawTool {
     Brush,
     Eraser,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalRedrawColor {
     Red,
     Green,
@@ -955,6 +1220,13 @@ impl LocalRedrawColor {
         match self {
             Self::Red => [244, 114, 137],
             Self::Green => [100, 213, 162],
+        }
+    }
+
+    fn color(self) -> Color {
+        match self {
+            Self::Red => Color::hex(0xF47289),
+            Self::Green => Color::hex(0x64D5A2),
         }
     }
 }
@@ -1111,46 +1383,9 @@ impl CanvasScene {
 impl Default for CanvasScene {
     fn default() -> Self {
         Self {
-            nodes: vec![
-                CanvasNode {
-                    id: "reference".into(),
-                    title: "海岸灯塔".into(),
-                    kind: "reference".into(),
-                    x: -354.0,
-                    y: -153.0,
-                    width: 464.0,
-                    height: 306.0,
-                    asset_index: 0,
-                    group_id: Some("batch-04".into()),
-                    collapsed: false,
-                },
-                CanvasNode {
-                    id: "variant-b".into(),
-                    title: "变体 B".into(),
-                    kind: "result".into(),
-                    x: 144.0,
-                    y: -153.0,
-                    width: 210.0,
-                    height: 139.0,
-                    asset_index: 1,
-                    group_id: Some("batch-04".into()),
-                    collapsed: false,
-                },
-                CanvasNode {
-                    id: "variant-c".into(),
-                    title: "变体 C".into(),
-                    kind: "result".into(),
-                    x: 144.0,
-                    y: 15.0,
-                    width: 210.0,
-                    height: 139.0,
-                    asset_index: 2,
-                    group_id: Some("batch-04".into()),
-                    collapsed: false,
-                },
-            ],
+            nodes: Vec::new(),
             selected: 0,
-            selected_ids: vec!["reference".into()],
+            selected_ids: Vec::new(),
             zoom: 1.0,
             pan_x: 0.0,
             pan_y: 0.0,
@@ -1183,10 +1418,10 @@ struct ProjectExport {
     quality: String,
     #[serde(default)]
     output_format: String,
-    #[serde(default)]
-    custom_width: String,
-    #[serde(default)]
-    custom_height: String,
+    #[serde(default = "default_custom_ratio_part", alias = "custom_width")]
+    custom_ratio_w: String,
+    #[serde(default = "default_custom_ratio_part", alias = "custom_height")]
+    custom_ratio_h: String,
     #[serde(default)]
     custom_quantity: String,
     #[serde(default)]
@@ -1196,6 +1431,7 @@ struct ProjectExport {
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Studio,
+    Projects,
     Canvas,
     History,
     Prompts,
@@ -1205,6 +1441,7 @@ impl Page {
     fn title(self) -> &'static str {
         match self {
             Page::Studio => "工作台",
+            Page::Projects => "项目",
             Page::Canvas => "无限画布",
             Page::History => "生成记录",
             Page::Prompts => "提示词库",
@@ -1272,101 +1509,101 @@ fn settings_search_input(ui: &mut Ui<'_>, query: &mut String, theme: Theme) {
     });
 }
 
-/// macOS 27（Golden Gate）Liquid Glass 交通灯球体：
-/// 外圈亮边渐变（底部折射反光更亮）+ 纵向渐变玻璃体 + 内圈折射暗环 + 顶部渐隐镜面高光。
-fn paint_traffic_glass(p: &mut cpui::Painter<'_>, rim: [Color; 2], ring: Color, body: [Color; 2]) {
-    let rim_stops = [ColorStop::new(rim[0], 0.0), ColorStop::new(rim[1], 1.0)];
-    p.fill_gradient(
-        Rect::new(0.0, 0.0, 14.0, 14.0),
-        7.0,
-        GradientShape::Linear(180.0),
-        &rim_stops,
-    );
-    let body_stops = [ColorStop::new(body[0], 0.0), ColorStop::new(body[1], 1.0)];
-    p.fill_gradient(
-        Rect::new(1.35, 1.35, 11.3, 11.3),
-        5.65,
-        GradientShape::Linear(180.0),
-        &body_stops,
-    );
-    p.circle((7.0, 7.0), 5.75, 0.85, ring.alpha(0.65));
-    let gloss_stops = [
-        ColorStop::new(Color::hex(0xFFFFFF).alpha(0.42), 0.0),
-        ColorStop::new(Color::hex(0xFFFFFF).alpha(0.0), 1.0),
-    ];
-    p.fill_gradient(
-        Rect::new(3.0, 2.2, 8.0, 3.2),
-        1.6,
-        GradientShape::Linear(180.0),
-        &gloss_stops,
-    );
+fn settings_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-settings")
 }
 
-fn draw_window_controls(ui: &mut Ui<'_>, close_requested: &mut bool, tooltip: &str) {
-    if cfg!(target_os = "macos") {
-        ui.row().gap(9.0).items_center().children(|ui| {
-            if ui
-                .canvas(14.0, 14.0)
-                .paint(|p| {
-                    let hovered = p.response().hovered();
-                    if hovered {
-                        paint_traffic_glass(
-                            p,
-                            [Color::hex(0xFF968A), Color::hex(0xFFB8AC)],
-                            Color::hex(0xC4382D),
-                            [Color::hex(0xFF8476), Color::hex(0xE84C3F)],
-                        );
-                        let mark = Color::hex(0x5E1711);
-                        p.line((4.6, 4.6), (9.4, 9.4), 1.35, mark);
-                        p.line((4.6, 9.4), (9.4, 4.6), 1.35, mark);
-                    } else {
-                        paint_traffic_glass(
-                            p,
-                            [Color::hex(0xFF8B7D), Color::hex(0xFFB0A3)],
-                            Color::hex(0xC4382D),
-                            [Color::hex(0xFF7364), Color::hex(0xE34235)],
-                        );
-                    }
-                })
-                .clicked()
-            {
-                *close_requested = true;
-            }
-            ui.canvas(14.0, 14.0).paint(|p| {
-                paint_traffic_glass(
-                    p,
-                    [Color::hex(0xFFE36E), Color::hex(0xFFF2A6)],
-                    Color::hex(0xC58F12),
-                    [Color::hex(0xFFD640), Color::hex(0xECAD0F)],
-                );
-            });
-            ui.canvas(14.0, 14.0).paint(|p| {
-                paint_traffic_glass(
-                    p,
-                    [Color::hex(0x90EA6A), Color::hex(0xB0F796)],
-                    Color::hex(0x2FA91C),
-                    [Color::hex(0x6BDF47), Color::hex(0x3BBD23)],
-                );
-            });
-        });
-    } else {
-        let mut close_theme = ui.theme();
-        close_theme.foreground = SUBTEXT;
-        close_theme.muted = PANEL;
-        close_theme.radius = 6.0;
-        close_theme.control_height = 30.0;
-        close_theme.font_size = 13.0;
-        if ui.with_theme(close_theme, |ui| {
-            ui.button("关闭")
-                .icon(IconName::Close)
-                .icon_only()
-                .ghost()
-                .tooltip(tooltip)
-                .clicked()
-        }) {
-            *close_requested = true;
-        }
-    }
+fn redraw_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-redraw")
+}
+
+fn project_form_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-project-form")
+}
+
+fn template_editor_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-template-editor")
+}
+
+fn template_picker_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-template-picker")
+}
+
+fn category_form_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-category-form")
+}
+
+fn key_dialog_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-key-dialog")
+}
+
+fn confirm_dialog_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-confirm-delete")
+}
+
+fn preview_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-image-preview")
+}
+
+fn canvas_ai_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-canvas-ai")
+}
+
+fn secondary_window_ids() -> [cpui::Window; 10] {
+    [
+        settings_window_id(),
+        redraw_window_id(),
+        project_form_window_id(),
+        template_editor_window_id(),
+        template_picker_window_id(),
+        category_form_window_id(),
+        key_dialog_window_id(),
+        confirm_dialog_window_id(),
+        preview_window_id(),
+        canvas_ai_window_id(),
+    ]
+}
+
+fn settings_window_options() -> Options {
+    // 独立顶层窗口（不设 parent，保证黄灯最小化的是设置窗口本身而不是主窗口）；
+    // macOS 用 integrated_title_bar 保留系统原生红绿灯（关闭 / 最小化到 Dock / 全屏缩放），
+    // Windows / Linux 保留系统标题栏及原生最小化、最大化、关闭按钮。
+    Options::new("设置")
+        .size(940, 680)
+        .min_size(820, 560)
+        .resizable(true)
+        .centered()
+        .integrated_title_bar(true)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum DeleteTarget {
+    Category(String),
+    Template(String),
+    Channel(String),
+    CanvasSelection,
+}
+
+fn dialog_button_theme(base: Theme) -> Theme {
+    let mut theme = settings_button_theme(base);
+    theme.radius = 8.0;
+    theme.control_height = 36.0;
+    theme.control_height_sm = 32.0;
+    theme.font_size = 13.0;
+    theme.surface = PANEL;
+    theme.muted = MUTED;
+    theme.border_strong = BORDER;
+    theme.foreground = TEXT;
+    theme
+}
+
+fn dialog_input_theme(base: Theme) -> Theme {
+    let mut theme = settings_control_theme(base);
+    theme.radius = 8.0;
+    theme.surface = PANEL;
+    theme.border = BORDER;
+    theme.font_size = 14.0;
+    theme
 }
 
 fn page_button_theme(base: Theme) -> Theme {
@@ -1399,6 +1636,178 @@ fn param_chip_theme(base: Theme, selected: bool) -> Theme {
     t.font_size_sm = 13.0;
     t.spacing = 4.0;
     t
+}
+
+#[derive(Clone, Copy)]
+enum RatioTileIcon {
+    Shape(u32, u32),
+    Dashed,
+    None,
+}
+
+/// 参数栏带描边的可选卡片（参考比例选择面板）：原生按钮承接焦点/键盘/点击，
+/// 叠加 `pointer_events_none` 画布绘制选中/悬停描边、按比例形状小图标与居中标签。
+fn ratio_card(
+    ui: &mut Ui<'_>,
+    aria_label: &str,
+    label: &str,
+    icon: RatioTileIcon,
+    selected: bool,
+    height: f32,
+    font_size: f32,
+) -> bool {
+    let mut theme = ui.theme();
+    theme.radius = 8.0;
+    theme.control_height = height;
+    theme.control_height_sm = height;
+    theme.font_size = font_size;
+    theme.font_size_sm = font_size;
+    theme.secondary = if selected {
+        Color::hex(0x2B2745)
+    } else {
+        Color::hex(0x202129)
+    };
+    theme.secondary_foreground = if selected { ACCENT } else { TEXT };
+    let mut clicked = false;
+    ui.stack().w_fill().h(height).children(|ui| {
+        let response = ui.with_theme(theme, |ui| {
+            ui.button("")
+                .aria_label(aria_label)
+                .variant(cpui::ButtonVariant::Secondary)
+                .w_fill()
+                .response()
+        });
+        clicked = response.clicked();
+        let hovered = response.hovered();
+        ui.canvas(Sizing::FILL, height)
+            .pointer_events_none()
+            .paint(move |p| {
+                let (w, h) = p.size();
+                let border_color = if selected {
+                    ACCENT
+                } else if hovered {
+                    Color::hex(0x525466)
+                } else {
+                    Color::hex(0x2F313C)
+                };
+                let mut frame = cpui::Path::new();
+                frame.rounded_rect(
+                    Rect::new(0.5, 0.5, (w - 1.0).max(1.0), (h - 1.0).max(1.0)),
+                    7.5,
+                );
+                p.stroke_path(
+                    &frame,
+                    cpui::StrokeStyle::new(if selected { 1.3 } else { 1.0 }),
+                    border_color,
+                );
+
+                let icon_color = if selected {
+                    ACCENT
+                } else if hovered {
+                    TEXT
+                } else {
+                    SUBTEXT
+                };
+                let text_color = if selected {
+                    ACCENT
+                } else if hovered {
+                    TEXT
+                } else {
+                    Color::hex(0xDADBE3)
+                };
+                let font = cpui::Font::ui(font_size);
+                let text_w = p.measure(font, label);
+                let text_y = h * 0.5 - font_size * 0.62;
+
+                match icon {
+                    RatioTileIcon::None => {
+                        p.text(
+                            font,
+                            (((w - text_w) * 0.5).max(2.0), text_y),
+                            label,
+                            text_color,
+                        );
+                    }
+                    RatioTileIcon::Shape(rw, rh) => {
+                        let icon_slot = 16.0;
+                        let start_x = ((w - icon_slot - 5.0 - text_w) * 0.5).max(4.0);
+                        let scale = 13.0 / rw.max(rh).max(1) as f32;
+                        let iw = (rw as f32 * scale).max(3.5);
+                        let ih = (rh as f32 * scale).max(3.5);
+                        let rect = Rect::new(
+                            start_x + 1.0 + (14.0 - iw) * 0.5,
+                            h * 0.5 - ih * 0.5,
+                            iw,
+                            ih,
+                        );
+                        let mut path = cpui::Path::new();
+                        path.rounded_rect(rect, 2.2);
+                        p.stroke_path(&path, cpui::StrokeStyle::new(1.5), icon_color);
+                        p.text(font, (start_x + icon_slot + 5.0, text_y), label, text_color);
+                    }
+                    RatioTileIcon::Dashed => {
+                        let icon_slot = 16.0;
+                        let start_x = ((w - icon_slot - 5.0 - text_w) * 0.5).max(4.0);
+                        let rect = Rect::new(start_x + 1.0, h * 0.5 - 7.0, 14.0, 14.0);
+                        let mut path = cpui::Path::new();
+                        path.rounded_rect(rect, 2.2);
+                        let dashes = [2.5_f32, 2.0];
+                        p.stroke_path(
+                            &path,
+                            cpui::StrokeStyle::new(1.3).dash(&dashes, 0.0),
+                            icon_color,
+                        );
+                        p.text(font, (start_x + icon_slot + 5.0, text_y), label, text_color);
+                    }
+                }
+            });
+    });
+    clicked
+}
+
+/// 设置页「支持粒度」勾选色块行，返回本次点击的粒度值（1K/2K/4K/8K）。
+fn settings_granularity_chips(ui: &mut Ui<'_>, selected: &[String]) -> Option<String> {
+    let mut clicked = None;
+    ui.row().w_fill().gap(6).items_center().children(|ui| {
+        for option in GRANULARITY_OPTIONS {
+            let active = selected.iter().any(|value| value == option);
+            let mut chip_theme = ui.theme();
+            chip_theme.radius = 7.0;
+            chip_theme.control_height = 32.0;
+            chip_theme.font_size = 13.0;
+            chip_theme.secondary = ACCENT_DARK;
+            chip_theme.secondary_foreground = ACCENT;
+            chip_theme.surface = PANEL;
+            chip_theme.border_strong = BORDER;
+            chip_theme.foreground = SUBTEXT;
+            if ui.with_theme(chip_theme, |ui| {
+                ui.button(option)
+                    .variant(if active {
+                        cpui::ButtonVariant::Secondary
+                    } else {
+                        cpui::ButtonVariant::Outline
+                    })
+                    .aria_label(format!("支持粒度 {option}"))
+                    .w(54)
+                    .clicked()
+            }) {
+                clicked = Some(option.to_string());
+            }
+        }
+    });
+    clicked
+}
+
+/// 切换勾选列表中的某个粒度；至少保留一项，结果按 1K→8K 顺序去重排列。
+fn toggle_granularity_in_list(list: &mut Vec<String>, target: &str) {
+    if list.iter().any(|value| value == target) {
+        if list.len() > 1 {
+            list.retain(|value| value != target);
+        }
+    } else {
+        list.push(target.to_string());
+    }
+    *list = sanitize_granularities(list);
 }
 
 /// 参数栏分组小标签行：左侧 12px 灰标签，右侧可选 11px 弱提示，不用 `ui.field` 的大白标签。
@@ -1555,6 +1964,170 @@ fn canvas_icon(ui: &mut Ui<'_>, icon: IconName, label: &str, enabled: bool) -> c
         .response()
 }
 
+fn redraw_mode_tabs(ui: &mut Ui<'_>, mode: &mut LocalRedrawMode) -> bool {
+    let mut changed = false;
+    ui.row()
+        .w_fill()
+        .h(44)
+        .p(4)
+        .gap(4)
+        .rounded(10)
+        .bg(BG)
+        .border(1, BORDER)
+        .items_center()
+        .children(|ui| {
+            for (value, label) in [
+                (LocalRedrawMode::Full, "整图重绘"),
+                (LocalRedrawMode::Local, "局部重绘"),
+            ] {
+                let active = *mode == value;
+                let mut theme = ui.theme();
+                theme.radius = 7.0;
+                theme.control_height = 34.0;
+                theme.font_size = 13.0;
+                theme.secondary = PANEL;
+                theme.secondary_foreground = ACCENT;
+                theme.foreground = SUBTEXT;
+                theme.muted = MUTED;
+                let clicked = ui.with_theme(theme, |ui| {
+                    ui.button(label)
+                        .variant(if active {
+                            cpui::ButtonVariant::Secondary
+                        } else {
+                            cpui::ButtonVariant::Ghost
+                        })
+                        .w_fill()
+                        .clicked()
+                });
+                if clicked && !active {
+                    *mode = value;
+                    changed = true;
+                }
+            }
+        });
+    changed
+}
+
+fn redraw_tool_button(ui: &mut Ui<'_>, icon: IconName, label: &str, active: bool) -> bool {
+    let mut clicked = false;
+    ui.stack().w_fill().h(38).children(|ui| {
+        ui.row()
+            .w_fill()
+            .h_fill()
+            .rounded(8)
+            .bg(if active { ACCENT_DARK } else { PANEL })
+            .border(1, if active { ACCENT.alpha(0.7) } else { BORDER })
+            .children(|_| {});
+        let mut theme = ui.theme();
+        theme.radius = 8.0;
+        theme.control_height = 38.0;
+        theme.font_size = 13.0;
+        theme.foreground = if active { ACCENT } else { TEXT };
+        theme.muted = if active {
+            ACCENT.alpha(0.18)
+        } else {
+            Color::hex(0xFFFFFF).alpha(0.06)
+        };
+        clicked = ui.with_theme(theme, |ui| {
+            ui.button(label).icon(icon).ghost().w_fill().clicked()
+        });
+    });
+    clicked
+}
+
+fn redraw_color_swatch(ui: &mut Ui<'_>, color: LocalRedrawColor, selected: bool) -> bool {
+    let fill = color.color();
+    let label = match color {
+        LocalRedrawColor::Red => "粉色标记",
+        LocalRedrawColor::Green => "绿色标记",
+    };
+    let response = ui.canvas(32, 32).aria_label(label).paint(|p| {
+        if selected {
+            p.circle((16.0, 16.0), 13.0, 1.6, fill);
+        }
+        p.rounded(Rect::new(7.0, 7.0, 18.0, 18.0), 9.0, fill);
+    });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
+fn prompt_category_row(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    label: &str,
+    selected: bool,
+    count: Option<usize>,
+    editable: bool,
+) -> (bool, bool, bool) {
+    let mut edit_clicked = false;
+    let mut delete_clicked = false;
+    let bg = if selected {
+        ACCENT_DARK
+    } else {
+        Color::hex(0x000000).alpha(0.0)
+    };
+    let fg = if selected { ACCENT } else { TEXT };
+    let icon_color = if selected { ACCENT } else { SUBTEXT };
+    let (_, response) = ui
+        .row()
+        .w_fill()
+        .h(36)
+        .px(8)
+        .gap(4)
+        .rounded(8)
+        .items_center()
+        .bg(bg)
+        .children_with_response(|ui| {
+            ui.icon(icon).size(14).text_color(icon_color);
+            ui.text(short_label(label, 10))
+                .text_size(13)
+                .text_color(fg)
+                .line_clamp(1)
+                .w_fill()
+                .ml(4);
+            if let Some(count) = count {
+                ui.text(count.to_string())
+                    .text_size(11)
+                    .text_color(SUBTEXT)
+                    .mr(if editable { 0 } else { 4 });
+            }
+            if editable {
+                let mut icon_theme = ui.theme();
+                icon_theme.foreground = SUBTEXT;
+                icon_theme.muted = MUTED;
+                icon_theme.control_height = 26.0;
+                icon_theme.radius = 6.0;
+                icon_theme.font_size = 12.0;
+                if ui.with_theme(icon_theme, |ui| {
+                    ui.button("编辑分类")
+                        .icon(IconName::Edit)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("重命名分类")
+                        .clicked()
+                }) {
+                    edit_clicked = true;
+                }
+                if ui.with_theme(icon_theme, |ui| {
+                    ui.button("删除分类")
+                        .icon(IconName::Trash)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("删除分类（该分类模板移入其他分类）")
+                        .clicked()
+                }) {
+                    delete_clicked = true;
+                }
+            }
+        });
+    if response.hovered() {
+        ui.set_cursor(cpui::CursorIcon::Pointer);
+    }
+    (response.clicked(), edit_clicked, delete_clicked)
+}
+
 // 采用原生按钮承接焦点、键盘和弹出菜单，图标与文字垂直排在其上。
 fn canvas_dock_button(
     ui: &mut Ui<'_>,
@@ -1606,6 +2179,8 @@ fn canvas_dock_button(
     })
 }
 
+type WindowGeometryEntry = (cpui::Window, (f32, f32), (f32, f32));
+
 struct Workbench {
     page: Page,
     store: Store,
@@ -1618,8 +2193,8 @@ struct Workbench {
     resolution: String,
     quality: String,
     output_format: String,
-    custom_width: String,
-    custom_height: String,
+    custom_ratio_w: String,
+    custom_ratio_h: String,
     custom_quantity: String,
     more_settings_open: bool,
     prompt_save_pending: bool,
@@ -1637,21 +2212,22 @@ struct Workbench {
     interface_url: String,
     interface_model: String,
     interface_protocol: String,
+    interface_granularities: Vec<String>,
     show_template: bool,
     show_prompt_editor: bool,
     editing_template: Option<usize>,
     prompt_category: String,
     prompt_search: String,
+    picker_category: String,
+    category_form_open: bool,
+    category_edit_target: Option<String>,
+    category_input: String,
+    category_error: Option<String>,
     template_name: String,
     template_prompt: String,
     template_category: String,
-    template_model: String,
-    template_size: String,
-    template_favorite: bool,
-    active_template: usize,
     studio_paths: Vec<PathBuf>,
     studio_bitmaps: Vec<Bitmap>,
-    studio_is_demo: bool,
     studio_compare: bool,
     preview_item: Option<(Bitmap, String)>,
     canvas_zoom: f32,
@@ -1664,11 +2240,23 @@ struct Workbench {
     canvas_clipboard: Vec<CanvasNode>,
     canvas_save_source: Option<PathBuf>,
     show_local_redraw: bool,
+    show_canvas_ai: bool,
+    pending_delete: Option<DeleteTarget>,
+    raise_windows: Vec<cpui::Window>,
+    template_editor_parent: cpui::Window,
+    category_form_parent: cpui::Window,
+    confirm_parent: cpui::Window,
+    window_geometry: Vec<WindowGeometryEntry>,
+    work_area: Option<(f32, f32, f32, f32)>,
+    picker_highlight_id: Option<String>,
+    picker_highlight_until: Option<Instant>,
     local_redraw_bitmap: Option<Bitmap>,
     local_redraw_overlay: Option<Bitmap>,
     local_redraw_overlay_rgba: Vec<u8>,
     local_redraw_mask_rgba: Vec<u8>,
     local_redraw_size: (u32, u32),
+    local_redraw_mode: LocalRedrawMode,
+    local_redraw_model: String,
     local_redraw_tool: LocalRedrawTool,
     local_redraw_color: LocalRedrawColor,
     local_redraw_brush_size: f32,
@@ -1680,17 +2268,18 @@ struct Workbench {
     canvas_undo: Vec<CanvasScene>,
     canvas_redo: Vec<CanvasScene>,
     logo: Bitmap,
-    image_a: Bitmap,
-    image_b: Bitmap,
-    image_c: Bitmap,
-    image_d: Bitmap,
-    reference: Bitmap,
-    reference_path: Option<PathBuf>,
-    reference_name: String,
     reference_paths: Vec<PathBuf>,
     reference_names: Vec<String>,
     reference_bitmaps: Vec<Bitmap>,
     local_assets: Vec<PathBuf>,
+    global_local_assets: Option<Vec<PathBuf>>,
+    active_project: Option<ActiveCanvasProject>,
+    show_project_form: bool,
+    project_form_mode: ProjectFormMode,
+    project_name_input: String,
+    project_dir_input: String,
+    project_form_error: Option<String>,
+    project_page_notice: Option<String>,
     canvas_bitmaps: std::collections::HashMap<usize, Option<Bitmap>>,
     history_preview_cache: Vec<(PathBuf, Bitmap)>,
     generation_rx: Option<Receiver<GenerationOutcome>>,
@@ -1703,61 +2292,30 @@ struct Workbench {
     settings_notice: Option<String>,
     connection_rx: Option<Receiver<(String, Result<(), String>)>>,
     connection_busy: bool,
+    auto_check_update: bool,
+    update_state: updates::UpdateState,
+    update_waker_set: bool,
+    update_action_error: Option<String>,
 }
 
 impl Workbench {
     fn new(dir: PathBuf) -> Self {
         let store = Store::load(dir);
-        store.ensure_demo_assets();
         let state = store.state.clone();
-        let image_a = Bitmap::from_png(include_bytes!("../assets/coast-A.png")).expect("coast-A");
-        let image_b = Bitmap::from_png(include_bytes!("../assets/coast-B.png")).expect("coast-B");
-        let image_c = Bitmap::from_png(include_bytes!("../assets/coast-C.png")).expect("coast-C");
-        let image_d = Bitmap::from_png(include_bytes!("../assets/coast-D.png")).expect("coast-D");
         let logo =
             Bitmap::from_png(include_bytes!("../assets/lumen-logo.png")).expect("lumen-logo");
-        let default_reference =
-            Bitmap::from_png(include_bytes!("../assets/coast-reference.png")).expect("reference");
         let local_assets = store.load_assets();
-        let reference_path = if state.last_reference_path.is_empty() {
-            local_assets
-                .iter()
-                .find(|path| {
-                    path.file_name().and_then(|name| name.to_str()) == Some("coast-reference.png")
-                })
-                .cloned()
-                .or_else(|| local_assets.last().cloned())
-        } else {
-            let path = PathBuf::from(&state.last_reference_path);
-            path.is_file().then_some(path)
-        };
-        let mut reference_paths = state
+        let reference_paths = state
             .last_reference_paths
             .iter()
             .map(PathBuf::from)
             .filter(|path| path.is_file())
             .collect::<Vec<_>>();
-        if reference_paths.is_empty()
-            && let Some(path) = reference_path.clone()
-        {
-            reference_paths.push(path);
-        }
         let mut reference_names = state.last_reference_names.clone();
-        if reference_names.is_empty() {
-            reference_names = reference_paths
-                .iter()
-                .map(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or("参考图")
-                        .to_string()
-                })
-                .collect();
-        }
-        while reference_names.len() < reference_paths.len() {
+        reference_names.truncate(reference_paths.len());
+        for path in &reference_paths[reference_names.len()..] {
             reference_names.push(
-                reference_paths[reference_names.len()]
-                    .file_name()
+                path.file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("参考图")
                     .to_string(),
@@ -1767,45 +2325,38 @@ impl Workbench {
             .iter()
             .filter_map(|path| load_bitmap_from_path(path))
             .collect::<Vec<_>>();
-        let reference = reference_bitmaps
-            .first()
-            .cloned()
-            .unwrap_or(default_reference);
-        let reference_path = reference_paths.first().cloned().or(reference_path);
-        let reference_name = reference_names
-            .first()
-            .cloned()
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                if state.last_reference_name.is_empty() {
-                    "海岸灯塔.png".into()
-                } else {
-                    state.last_reference_name.clone()
-                }
-            });
         let db = Database::new(&store.root);
         let mut canvas_scene = db.load_canvas_scene().unwrap_or_default();
         canvas_scene.normalize_selection();
         let inferred_aspect = aspect_ratio_from_size(&state.last_size);
+        let (custom_ratio_w, custom_ratio_h) =
+            migrate_custom_ratio_parts(&state.last_custom_ratio_w, &state.last_custom_ratio_h);
+        let initial_resolution = if state.last_resolution.is_empty() {
+            default_resolution()
+        } else {
+            state.last_resolution.clone()
+        };
+        let initial_aspect = if state.last_aspect_ratio.is_empty()
+            || (state.last_aspect_ratio == default_aspect_ratio()
+                && inferred_aspect != default_aspect_ratio())
+        {
+            inferred_aspect
+        } else {
+            state.last_aspect_ratio.clone()
+        };
         let mut workbench = Self {
             page: Page::Studio,
             prompt: state.last_prompt.clone(),
             model: state.last_model.clone(),
-            size: state.last_size.clone(),
+            size: dimensions_for_ratio_resolution_custom(
+                &initial_aspect,
+                &custom_ratio_w,
+                &custom_ratio_h,
+                &initial_resolution,
+            ),
             quantity: state.last_quantity.clone(),
-            aspect_ratio: if state.last_aspect_ratio.is_empty()
-                || (state.last_aspect_ratio == default_aspect_ratio()
-                    && inferred_aspect != default_aspect_ratio())
-            {
-                inferred_aspect
-            } else {
-                state.last_aspect_ratio.clone()
-            },
-            resolution: if state.last_resolution.is_empty() {
-                default_resolution()
-            } else {
-                state.last_resolution.clone()
-            },
+            aspect_ratio: initial_aspect,
+            resolution: initial_resolution,
             quality: if state.last_quality.is_empty() {
                 default_quality()
             } else {
@@ -1816,16 +2367,8 @@ impl Workbench {
             } else {
                 state.last_output_format.clone()
             },
-            custom_width: if state.last_custom_width.is_empty() {
-                default_custom_width()
-            } else {
-                state.last_custom_width.clone()
-            },
-            custom_height: if state.last_custom_height.is_empty() {
-                default_custom_height()
-            } else {
-                state.last_custom_height.clone()
-            },
+            custom_ratio_w,
+            custom_ratio_h,
             custom_quantity: if state.last_custom_quantity.is_empty() {
                 default_custom_quantity()
             } else {
@@ -1859,21 +2402,22 @@ impl Workbench {
             interface_url: String::new(),
             interface_model: String::new(),
             interface_protocol: "openai_compatible".into(),
+            interface_granularities: default_interface_granularities("openai_compatible"),
             show_template: false,
             show_prompt_editor: false,
             editing_template: None,
             prompt_category: "全部模板".into(),
             prompt_search: String::new(),
+            picker_category: "全部模板".into(),
+            category_form_open: false,
+            category_edit_target: None,
+            category_input: String::new(),
+            category_error: None,
             template_name: String::new(),
             template_prompt: String::new(),
-            template_category: "场景改图".into(),
-            template_model: "GPT Image".into(),
-            template_size: "1536 × 1024".into(),
-            template_favorite: false,
-            active_template: 0,
+            template_category: String::new(),
             studio_paths: Vec::new(),
             studio_bitmaps: Vec::new(),
-            studio_is_demo: true,
             studio_compare: false,
             preview_item: None,
             canvas_zoom: canvas_scene.zoom,
@@ -1886,14 +2430,26 @@ impl Workbench {
             canvas_clipboard: Vec::new(),
             canvas_save_source: None,
             show_local_redraw: false,
+            show_canvas_ai: false,
+            pending_delete: None,
+            raise_windows: Vec::new(),
+            template_editor_parent: cpui::Window::MAIN,
+            category_form_parent: cpui::Window::MAIN,
+            confirm_parent: cpui::Window::MAIN,
+            window_geometry: Vec::new(),
+            work_area: None,
+            picker_highlight_id: None,
+            picker_highlight_until: None,
             local_redraw_bitmap: None,
             local_redraw_overlay: None,
             local_redraw_overlay_rgba: Vec::new(),
             local_redraw_mask_rgba: Vec::new(),
             local_redraw_size: (0, 0),
+            local_redraw_mode: LocalRedrawMode::Local,
+            local_redraw_model: state.last_model.clone(),
             local_redraw_tool: LocalRedrawTool::Brush,
             local_redraw_color: LocalRedrawColor::Red,
-            local_redraw_brush_size: 65.0,
+            local_redraw_brush_size: 90.0,
             local_redraw_prompt: String::new(),
             local_redraw_drawing: false,
             local_redraw_last_point: None,
@@ -1902,17 +2458,18 @@ impl Workbench {
             canvas_undo: Vec::new(),
             canvas_redo: Vec::new(),
             logo,
-            image_a,
-            image_b,
-            image_c,
-            image_d,
-            reference,
-            reference_path,
-            reference_name,
             reference_paths,
             reference_names,
             reference_bitmaps,
             local_assets,
+            global_local_assets: None,
+            active_project: None,
+            show_project_form: false,
+            project_form_mode: ProjectFormMode::Create,
+            project_name_input: "未命名项目".into(),
+            project_dir_input: String::new(),
+            project_form_error: None,
+            project_page_notice: None,
             canvas_bitmaps: std::collections::HashMap::new(),
             history_preview_cache: Vec::new(),
             generation_rx: None,
@@ -1925,9 +2482,14 @@ impl Workbench {
             settings_notice: None,
             connection_rx: None,
             connection_busy: false,
+            auto_check_update: state.auto_check_update,
+            update_state: updates::state(),
+            update_waker_set: false,
+            update_action_error: None,
             store,
             db,
         };
+        workbench.normalize_resolution_for_channel();
         workbench.init_studio_batch();
         workbench.save();
         workbench
@@ -1963,69 +2525,594 @@ impl Workbench {
         self.store.state.last_resolution = self.resolution.clone();
         self.store.state.last_quality = self.quality.clone();
         self.store.state.last_output_format = self.output_format.clone();
-        self.store.state.last_custom_width = self.custom_width.clone();
-        self.store.state.last_custom_height = self.custom_height.clone();
+        self.store.state.last_custom_ratio_w = self.custom_ratio_w.clone();
+        self.store.state.last_custom_ratio_h = self.custom_ratio_h.clone();
         self.store.state.last_custom_quantity = self.custom_quantity.clone();
         self.store.state.last_generation_mode = self.generation_mode;
         self.store.state.last_channel = self.channel.clone();
         self.store.state.last_reference_path = self
-            .reference_path
-            .as_ref()
+            .reference_paths
+            .first()
             .map(|path| path.to_string_lossy().to_string())
             .unwrap_or_default();
-        self.store.state.last_reference_name = self.reference_name.clone();
+        self.store.state.last_reference_name =
+            self.reference_names.first().cloned().unwrap_or_default();
         self.store.state.last_reference_paths = self
             .reference_paths
             .iter()
             .map(|path| path.to_string_lossy().to_string())
             .collect();
         self.store.state.last_reference_names = self.reference_names.clone();
-        self.store.state.asset_order = self
-            .local_assets
-            .iter()
-            .map(|path| path.to_string_lossy().to_string())
-            .collect();
+        if self.active_project.is_none() {
+            self.store.state.asset_order = self
+                .local_assets
+                .iter()
+                .map(|path| path.to_string_lossy().to_string())
+                .collect();
+        }
+        self.store.state.auto_check_update = self.auto_check_update;
         self.store.persist();
+        self.persist_active_project();
     }
 
-    fn images(&self) -> [&Bitmap; 4] {
-        [&self.image_a, &self.image_b, &self.image_c, &self.image_d]
+    fn poll_updates(&mut self, ui: &mut Ui<'_>) {
+        if !self.update_waker_set {
+            updates::set_waker(ui.waker());
+            self.update_waker_set = true;
+        }
+        self.update_state = updates::state();
+        if matches!(
+            self.update_state,
+            updates::UpdateState::Checking | updates::UpdateState::Downloading { .. }
+        ) {
+            ui.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    fn draw_software_update_card(&mut self, ui: &mut Ui<'_>) {
+        let btn_theme = settings_button_theme(ui.theme());
+        let state = self.update_state.clone();
+        let can_install = updates::can_install();
+        let hint = updates::delivery_hint();
+        let action_error = self.update_action_error.clone();
+        let current_version = updates::CURRENT_VERSION.to_string();
+
+        let (headline, subline, status_color, notes_preview, download_percent) = match &state {
+            updates::UpdateState::Off => (
+                "自动更新未启用".to_string(),
+                "当前构建未内置有效更新公钥，可从发布页手动下载新版本。".to_string(),
+                SUBTEXT,
+                None,
+                None,
+            ),
+            updates::UpdateState::Idle => (
+                "尚未检查更新".to_string(),
+                format!("当前版本 {current_version} · {hint}"),
+                SUBTEXT,
+                None,
+                None,
+            ),
+            updates::UpdateState::Checking => (
+                "正在检查更新…".to_string(),
+                "正在获取已签名的更新清单并校验签名。".to_string(),
+                ACCENT,
+                None,
+                None,
+            ),
+            updates::UpdateState::Latest => (
+                format!("当前已是最新版本（{current_version}）"),
+                "没有发现比当前版本更新的发布。".to_string(),
+                GREEN,
+                None,
+                None,
+            ),
+            updates::UpdateState::Found { version, notes } => {
+                let preview = notes
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(|line| line.chars().take(96).collect::<String>())
+                    .filter(|line| !line.is_empty());
+                let sub = if can_install {
+                    format!("发现新版本 {version}，点击「立即更新」下载并在重启后完成安装。")
+                } else {
+                    format!("发现新版本 {version}，当前安装方式需前往发布页下载升级。")
+                };
+                (format!("发现新版本 {version}"), sub, ACCENT, preview, None)
+            }
+            updates::UpdateState::Downloading { version, percent } => (
+                format!("正在下载新版本 {version}（{percent}%）"),
+                "下载完成后会自动核对文件大小与 Ed25519 签名。".to_string(),
+                ACCENT,
+                None,
+                Some(*percent),
+            ),
+            updates::UpdateState::Ready { version } => (
+                format!("新版本 {version} 已准备就绪"),
+                "更新包已通过签名校验，重启后立即完成安装。".to_string(),
+                GREEN,
+                None,
+                None,
+            ),
+            updates::UpdateState::Failed(error) => (
+                "检查更新失败".to_string(),
+                error.clone(),
+                WARNING_COLOR,
+                None,
+                None,
+            ),
+            updates::UpdateState::InstallFailed(error) => (
+                "更新安装未完成".to_string(),
+                error.clone(),
+                WARNING_COLOR,
+                None,
+                None,
+            ),
+        };
+        let (action, enabled, button_label) = update_ui_action(&state, can_install);
+
+        ui.column().w_fill().gap(0).children(|ui| {
+            settings_group_heading(ui, "软件更新");
+            ui.column()
+                .w_fill()
+                .gap(0)
+                .rounded(12)
+                .bg(SURFACE)
+                .children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .py(12)
+                        .items_center()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text("自动检查更新").text_size(15).text_color(TEXT);
+                                ui.text(
+                                    "启动后 5 秒首检，之后每 24 小时检查一次；只提醒，不自动下载。",
+                                )
+                                .text_size(13)
+                                .text_color(SUBTEXT);
+                            });
+                            let mut enabled_switch = self.auto_check_update;
+                            if ui.switch(&mut enabled_switch, "").changed() {
+                                self.auto_check_update = enabled_switch;
+                                updates::set_auto_check(enabled_switch);
+                                self.save();
+                            }
+                        });
+                    settings_divider(ui);
+                    ui.row()
+                        .w_fill()
+                        .px(14)
+                        .py(12)
+                        .items_center()
+                        .gap(12)
+                        .children(|ui| {
+                            ui.column().w_fill().gap(4).children(|ui| {
+                                ui.text(&headline).text_size(15).text_color(TEXT);
+                                ui.text(&subline).text_size(13).text_color(status_color);
+                                if let Some(preview) = &notes_preview {
+                                    ui.text(preview).text_size(12).text_color(SUBTEXT);
+                                }
+                                if let Some(error) = &action_error {
+                                    ui.text(format!("打开链接失败：{error}"))
+                                        .text_size(12)
+                                        .text_color(WARNING_COLOR);
+                                }
+                            });
+                            if let Some(percent) = download_percent {
+                                ui.column().w(180).gap(6).children(|ui| {
+                                    ui.progress(f64::from(percent) / 100.0);
+                                    ui.text(format!("{percent}%"))
+                                        .text_size(12)
+                                        .text_color(ACCENT);
+                                });
+                            }
+                            ui.row().gap(8).items_center().children(|ui| {
+                                if ui.with_theme(btn_theme, |ui| {
+                                    ui.button("发布页")
+                                        .icon(IconName::ArrowUpRight)
+                                        .variant(cpui::ButtonVariant::Secondary)
+                                        .clicked()
+                                }) {
+                                    self.open_update_release_page();
+                                }
+                                if action != UpdateUiAction::None
+                                    && ui.with_theme(btn_theme, |ui| {
+                                        ui.button(button_label)
+                                            .icon(match action {
+                                                UpdateUiAction::Install => IconName::Download,
+                                                UpdateUiAction::Restart => IconName::ArrowUp,
+                                                _ => IconName::ArrowUpRight,
+                                            })
+                                            .variant(cpui::ButtonVariant::Secondary)
+                                            .disabled(!enabled)
+                                            .clicked()
+                                    })
+                                {
+                                    self.perform_update_action(action, ui);
+                                }
+                            });
+                        });
+                });
+        });
+    }
+
+    fn open_update_release_page(&mut self) {
+        let version = match &self.update_state {
+            updates::UpdateState::Found { version, .. } => Some(version.clone()),
+            _ => None,
+        };
+        if let Err(error) = updates::open_release_page(version.as_deref()) {
+            self.update_action_error = Some(error);
+        }
+    }
+
+    fn perform_update_action(&mut self, action: UpdateUiAction, ui: &mut Ui<'_>) {
+        match action {
+            UpdateUiAction::Check => {
+                self.update_action_error = None;
+                updates::check();
+            }
+            UpdateUiAction::Install => {
+                self.update_action_error = None;
+                updates::install();
+            }
+            UpdateUiAction::Restart => {
+                self.update_action_error = None;
+                updates::restart();
+                self.save();
+                ui.quit();
+            }
+            UpdateUiAction::OpenPage => self.open_update_release_page(),
+            UpdateUiAction::None => {}
+        }
+    }
+
+    fn current_assets_dir(&self) -> PathBuf {
+        self.active_project
+            .as_ref()
+            .map(|project| project.dir.join("assets"))
+            .unwrap_or_else(|| self.store.root.join("assets"))
+    }
+
+    fn open_project_form(&mut self, mode: ProjectFormMode) {
+        self.project_form_mode = mode;
+        self.project_form_error = None;
+        self.project_dir_input.clear();
+        if mode == ProjectFormMode::Create {
+            let mut candidate = "未命名项目".to_string();
+            let mut index = 2;
+            while self
+                .store
+                .state
+                .canvas_projects
+                .iter()
+                .any(|entry| entry.name == candidate)
+            {
+                candidate = format!("未命名项目 {index}");
+                index += 1;
+            }
+            self.project_name_input = candidate;
+        }
+        self.show_project_form = true;
+        self.raise_windows.push(project_form_window_id());
+    }
+
+    fn register_canvas_project(
+        &mut self,
+        id: &str,
+        name: &str,
+        dir: &Path,
+        updated_at: &str,
+        persist: bool,
+    ) {
+        let dir_string = dir.to_string_lossy().into_owned();
+        self.store
+            .state
+            .canvas_projects
+            .retain(|entry| entry.dir != dir_string && (id.is_empty() || entry.id != id));
+        self.store.state.canvas_projects.insert(
+            0,
+            CanvasProjectEntry {
+                id: id.to_string(),
+                name: name.to_string(),
+                dir: dir_string,
+                updated_at: updated_at.to_string(),
+            },
+        );
+        if persist {
+            self.store.persist();
+        }
+    }
+
+    fn create_canvas_project(&mut self, name: &str, dir: &Path) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("请输入项目名称".into());
+        }
+        let canonical =
+            fs::canonicalize(dir).map_err(|_| "所选目录不存在或无法访问".to_string())?;
+        if !canonical.is_dir() {
+            return Err("所选路径不是文件夹".into());
+        }
+        if canonical.parent().is_none() {
+            return Err("不能将磁盘根目录作为项目目录".into());
+        }
+        if !directory_is_empty(&canonical)? {
+            return Err("所选目录不是空目录，请选择没有任何文件的空文件夹".into());
+        }
+        fs::create_dir_all(canonical.join("assets"))
+            .map_err(|error| format!("无法创建项目图片目录：{error}"))?;
+
+        let now = Utc::now().to_rfc3339();
+        let id = Uuid::new_v4().to_string();
+        let file = CanvasProjectFile {
+            format: PROJECT_FORMAT.into(),
+            id: id.clone(),
+            name: name.to_string(),
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            prompt: String::new(),
+            scene: empty_canvas_scene(),
+            assets: Vec::new(),
+        };
+        write_project_file(&canonical, &file)?;
+        self.register_canvas_project(&id, name, &canonical, &now, true);
+        self.activate_loaded_project(
+            ActiveCanvasProject {
+                id,
+                name: name.to_string(),
+                dir: canonical,
+                created_at: now,
+            },
+            file.scene,
+            Vec::new(),
+        );
+        self.show_project_form = false;
+        self.project_form_error = None;
+        self.save();
+        Ok(())
+    }
+
+    fn import_or_open_canvas_project(&mut self, dir: &Path) -> Result<(), String> {
+        let canonical =
+            fs::canonicalize(dir).map_err(|_| "所选目录不存在或无法访问".to_string())?;
+        if !canonical.is_dir() {
+            return Err("所选路径不是文件夹".into());
+        }
+        let mut file = read_project_file(&canonical)?;
+        if file.name.trim().is_empty() {
+            file.name = canonical
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "未命名项目".into());
+        }
+        let now = Utc::now().to_rfc3339();
+        if file.id.is_empty() {
+            file.id = Uuid::new_v4().to_string();
+        }
+        if file.created_at.is_empty() {
+            file.created_at = if file.updated_at.is_empty() {
+                now.clone()
+            } else {
+                file.updated_at.clone()
+            };
+        }
+        file.updated_at = now.clone();
+        fs::create_dir_all(canonical.join("assets"))
+            .map_err(|error| format!("无法访问项目图片目录：{error}"))?;
+        write_project_file(&canonical, &file)?;
+
+        let mut resolved_assets = Vec::with_capacity(file.assets.len());
+        for entry in &file.assets {
+            let entry_path = Path::new(entry);
+            if entry_path.is_absolute() {
+                resolved_assets.push(entry_path.to_path_buf());
+            } else if is_safe_relative_asset(entry) {
+                resolved_assets.push(canonical.join(entry));
+            } else {
+                return Err(format!("项目资源路径不合法：{entry}"));
+            }
+        }
+        self.register_canvas_project(&file.id, &file.name, &canonical, &file.updated_at, true);
+        let created_at = file.created_at.clone();
+        self.activate_loaded_project(
+            ActiveCanvasProject {
+                id: file.id,
+                name: file.name,
+                dir: canonical,
+                created_at,
+            },
+            file.scene,
+            resolved_assets,
+        );
+        self.show_project_form = false;
+        self.project_form_error = None;
+        self.save();
+        Ok(())
+    }
+
+    fn activate_loaded_project(
+        &mut self,
+        project: ActiveCanvasProject,
+        mut scene: CanvasScene,
+        assets: Vec<PathBuf>,
+    ) {
+        if self.active_project.is_none() {
+            self.global_local_assets = Some(std::mem::take(&mut self.local_assets));
+        }
+        scene.normalize_selection();
+        self.canvas_zoom = scene.zoom.clamp(0.2, 3.0);
+        self.canvas_pan = (scene.pan_x, scene.pan_y);
+        scene.zoom = self.canvas_zoom;
+        scene.pan_x = self.canvas_pan.0;
+        scene.pan_y = self.canvas_pan.1;
+
+        self.local_assets = assets;
+        self.canvas_scene = scene;
+        self.canvas_bitmaps.clear();
+        self.canvas_undo.clear();
+        self.canvas_redo.clear();
+        self.canvas_clipboard.clear();
+        self.canvas_drag = None;
+        self.canvas_pan_tool = false;
+        self.local_redraw_drawing = false;
+        self.active_project = Some(project);
+        self.page = Page::Canvas;
+    }
+
+    fn persist_active_project(&mut self) {
+        let Some(active) = self.active_project.clone() else {
+            return;
+        };
+        let assets_dir = active.dir.join("assets");
+        let _ = fs::create_dir_all(&assets_dir);
+        for path in &mut self.local_assets {
+            let inside = path
+                .canonicalize()
+                .ok()
+                .is_some_and(|resolved| resolved.starts_with(&active.dir));
+            if inside || !path.is_file() {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "image".into());
+            let extension = path
+                .extension()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "png".into());
+            let short_id: String = Uuid::new_v4()
+                .simple()
+                .to_string()
+                .chars()
+                .take(8)
+                .collect();
+            let dest = assets_dir.join(format!("{stem}-{short_id}.{extension}"));
+            if fs::copy(&*path, &dest).is_ok() {
+                *path = dest;
+            }
+        }
+
+        self.canvas_scene.zoom = self.canvas_zoom;
+        self.canvas_scene.pan_x = self.canvas_pan.0;
+        self.canvas_scene.pan_y = self.canvas_pan.1;
+        let assets: Vec<String> = self
+            .local_assets
+            .iter()
+            .map(|path| {
+                path.strip_prefix(&active.dir)
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| path.to_string_lossy().into_owned())
+            })
+            .collect();
+        let now = Utc::now().to_rfc3339();
+        let file = CanvasProjectFile {
+            format: PROJECT_FORMAT.into(),
+            id: active.id.clone(),
+            name: active.name.clone(),
+            created_at: active.created_at.clone(),
+            updated_at: now.clone(),
+            prompt: self.prompt.clone(),
+            scene: self.canvas_scene.clone(),
+            assets,
+        };
+        if write_project_file(&active.dir, &file).is_ok() {
+            self.register_canvas_project(&active.id, &active.name, &active.dir, &now, true);
+        }
+    }
+
+    fn project_cover_bitmap(&mut self, path: &Path) -> Option<Bitmap> {
+        if let Some((_, bitmap)) = self
+            .history_preview_cache
+            .iter()
+            .find(|(cached, _)| cached == path)
+        {
+            return Some(bitmap.clone());
+        }
+        let bitmap = load_bitmap_from_path(path)?;
+        self.history_preview_cache
+            .push((path.to_path_buf(), bitmap.clone()));
+        if self.history_preview_cache.len() > 120 {
+            self.history_preview_cache.remove(0);
+        }
+        Some(bitmap)
+    }
+
+    fn refresh_size(&mut self) {
+        self.size = dimensions_for_ratio_resolution_custom(
+            &self.aspect_ratio,
+            &self.custom_ratio_w,
+            &self.custom_ratio_h,
+            &self.resolution,
+        );
+    }
+
+    /// 当前选中接口支持的分辨率粒度（未选择接口时展示全部四档）。
+    fn current_supported_granularities(&self) -> Vec<String> {
+        self.selected_channel_config()
+            .map(|channel| channel.supported_granularities())
+            .unwrap_or_else(default_channel_granularities)
+    }
+
+    /// 保证 `self.resolution` 落在当前接口支持的粒度内，并同步 `self.size`。
+    fn normalize_resolution_for_channel(&mut self) -> Vec<String> {
+        let supported = self.current_supported_granularities();
+        if !supported.iter().any(|value| value == &self.resolution) {
+            self.resolution = supported[0].clone();
+            self.refresh_size();
+            self.save();
+        }
+        supported
     }
 
     fn set_aspect_ratio(&mut self, ratio: &str) {
         self.aspect_ratio = ratio.to_string();
-        if ratio != "custom" {
-            self.size = dimensions_for_ratio_resolution(ratio, &self.resolution);
-        } else {
-            self.size = format!("{}x{}", self.custom_width, self.custom_height);
-        }
+        self.refresh_size();
         self.save();
     }
 
     fn set_resolution(&mut self, resolution: &str) {
         self.resolution = resolution.to_string();
-        if self.aspect_ratio != "custom" {
-            self.size = dimensions_for_ratio_resolution(&self.aspect_ratio, resolution);
-        }
+        self.refresh_size();
         self.save();
     }
 
-    fn set_custom_size(&mut self) {
-        let width = self
-            .custom_width
-            .parse::<u32>()
-            .unwrap_or(1024)
-            .clamp(256, 8192);
-        let height = self
-            .custom_height
-            .parse::<u32>()
-            .unwrap_or(1024)
-            .clamp(256, 8192);
-        self.custom_width = width.to_string();
-        self.custom_height = height.to_string();
-        self.size = format!("{}x{}", width, height);
+    fn set_custom_ratio_input(&mut self) {
+        self.custom_ratio_w = self
+            .custom_ratio_w
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .take(2)
+            .collect();
+        self.custom_ratio_h = self
+            .custom_ratio_h
+            .chars()
+            .filter(|ch| ch.is_ascii_digit())
+            .take(2)
+            .collect();
         self.aspect_ratio = "custom".into();
+        self.refresh_size();
         self.save();
+    }
+
+    fn commit_custom_ratio_input(&mut self) {
+        self.custom_ratio_w = normalize_custom_ratio_text(&self.custom_ratio_w);
+        self.custom_ratio_h = normalize_custom_ratio_text(&self.custom_ratio_h);
+        self.aspect_ratio = "custom".into();
+        self.refresh_size();
+        self.save();
+    }
+
+    fn gemini_aspect_ratio_value(&self) -> String {
+        if self.aspect_ratio == "custom" {
+            custom_ratio_label(&self.custom_ratio_w, &self.custom_ratio_h)
+        } else {
+            self.aspect_ratio.clone()
+        }
     }
 
     fn set_quantity(&mut self, quantity: &str) {
@@ -2037,7 +3124,7 @@ impl Workbench {
     }
 
     fn set_reference_path(&mut self, source: PathBuf) -> Result<(), String> {
-        let assets_dir = self.store.root.join("assets");
+        let assets_dir = self.current_assets_dir();
         let stored_path = if source.starts_with(&assets_dir) {
             source.clone()
         } else {
@@ -2074,9 +3161,6 @@ impl Workbench {
             self.reference_names.push(name.clone());
             self.reference_bitmaps.push(bitmap.clone());
         }
-        self.reference = bitmap;
-        self.reference_path = Some(stored_path.clone());
-        self.reference_name = name;
         if !self.local_assets.iter().any(|path| path == &stored_path) {
             self.local_assets.push(stored_path.clone());
         }
@@ -2108,20 +3192,6 @@ impl Workbench {
         }
         if index < self.reference_bitmaps.len() {
             self.reference_bitmaps.remove(index);
-        }
-        if let Some(path) = self.reference_paths.first().cloned() {
-            self.reference_path = Some(path);
-            self.reference_name = self
-                .reference_names
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "参考图".into());
-            if let Some(bitmap) = self.reference_bitmaps.first().cloned() {
-                self.reference = bitmap;
-            }
-        } else {
-            self.reference_path = None;
-            self.reference_name = "未选择参考图".into();
         }
         self.save();
     }
@@ -2167,27 +3237,6 @@ impl Workbench {
                     .or_insert_with(|| load_bitmap_from_path(path));
             }
         }
-    }
-
-    fn cached_history_preview(&mut self, path: Option<&Path>, fallback: &Bitmap) -> Bitmap {
-        if let Some(path) = path {
-            if let Some((_, bitmap)) = self
-                .history_preview_cache
-                .iter()
-                .find(|(cached_path, _)| cached_path == path)
-            {
-                return bitmap.clone();
-            }
-            if let Some(bitmap) = load_bitmap_from_path(path) {
-                self.history_preview_cache
-                    .push((path.to_path_buf(), bitmap.clone()));
-                if self.history_preview_cache.len() > 120 {
-                    self.history_preview_cache.remove(0);
-                }
-                return bitmap;
-            }
-        }
-        fallback.clone()
     }
 
     fn selected_canvas_asset_path(&self) -> Option<PathBuf> {
@@ -2309,7 +3358,11 @@ impl Workbench {
                             (Page::History, IconName::Clock),
                             (Page::Prompts, IconName::Bookmark),
                         ] {
-                            let active = self.page == page;
+                            let active = if page == Page::Canvas {
+                                matches!(self.page, Page::Projects | Page::Canvas)
+                            } else {
+                                self.page == page
+                            };
                             let label = page.title();
                             let mut nav_theme = base_theme;
                             nav_theme.radius = 9.0;
@@ -2333,11 +3386,40 @@ impl Workbench {
                                 })
                             };
                             if clicked {
-                                self.page = page;
+                                self.persist_active_project();
+                                self.page = if page == Page::Canvas {
+                                    Page::Projects
+                                } else {
+                                    page
+                                };
                             }
                         }
                     });
                     ui.spacer();
+                    let update_hint = match &self.update_state {
+                        updates::UpdateState::Found { version, .. } => {
+                            Some(format!("新版本 {version}"))
+                        }
+                        updates::UpdateState::Ready { version } => {
+                            Some(format!("{version} 待重启"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(label) = update_hint {
+                        let mut update_theme = base_theme;
+                        update_theme.secondary = ACCENT_DARK;
+                        update_theme.secondary_foreground = ACCENT;
+                        if ui.with_theme(update_theme, |ui| {
+                            ui.button(label)
+                                .icon(IconName::Download)
+                                .variant(cpui::ButtonVariant::Secondary)
+                                .tooltip("发现可用更新，点击前往「软件更新」")
+                                .clicked()
+                        }) {
+                            self.settings_section = "关于".into();
+                            self.open_settings_window(ui);
+                        }
+                    }
                     let mut settings_theme = base_theme;
                     settings_theme.surface = PANEL;
                     settings_theme.muted = MUTED;
@@ -2347,19 +3429,15 @@ impl Workbench {
                     settings_theme.control_height = 38.0;
                     settings_theme.spacing = 8.0;
                     if ui.with_theme(settings_theme, |ui| {
-                        ui.button("设置").outline().icon(IconName::Gear).clicked()
+                        ui.button("设置")
+                            .icon(IconName::Gear)
+                            .icon_only()
+                            .outline()
+                            .tooltip("设置")
+                            .clicked()
                     }) {
-                        self.show_settings = true;
+                        self.open_settings_window(ui);
                     }
-                    ui.row()
-                        .h(34)
-                        .px(14)
-                        .rounded_full()
-                        .items_center()
-                        .bg(GREEN_BG)
-                        .children(|ui| {
-                            ui.text("本地模式").text_size(12).text_color(GREEN);
-                        });
                 });
             ui.separator();
         });
@@ -2378,33 +3456,8 @@ impl Workbench {
         if !bitmaps.is_empty() {
             self.studio_paths = valid_paths;
             self.studio_bitmaps = bitmaps;
-            self.studio_is_demo = false;
             self.selected = 0;
         }
-    }
-
-    /// 当前工作台展示的批次：(图片路径, 位图, 是否为示例批次)。
-    fn current_studio_batch(&self) -> (Vec<PathBuf>, Vec<Bitmap>, bool) {
-        if !self.studio_is_demo && !self.studio_bitmaps.is_empty() {
-            let count = self.studio_bitmaps.len().min(self.studio_paths.len());
-            return (
-                self.studio_paths[..count].to_vec(),
-                self.studio_bitmaps[..count].to_vec(),
-                false,
-            );
-        }
-        let demo_dir = self.store.root.join("assets");
-        let paths = ["coast-A.png", "coast-B.png", "coast-C.png", "coast-D.png"]
-            .iter()
-            .map(|name| demo_dir.join(name))
-            .collect();
-        let bitmaps = vec![
-            self.image_a.clone(),
-            self.image_b.clone(),
-            self.image_c.clone(),
-            self.image_d.clone(),
-        ];
-        (paths, bitmaps, true)
     }
 
     fn put_paths_on_canvas(&mut self, paths: &[PathBuf], title: &str) {
@@ -2545,41 +3598,43 @@ impl Workbench {
         compare_theme.secondary = ACCENT_DARK;
         compare_theme.secondary_foreground = ACCENT;
 
-        let (paths, bitmaps, is_demo) = self.current_studio_batch();
-        let count = bitmaps.len().min(paths.len()).max(1);
+        let paths = self.studio_paths.clone();
+        let bitmaps = self.studio_bitmaps.clone();
+        let has_results = !bitmaps.is_empty() && !paths.is_empty();
+        let count = bitmaps.len().min(paths.len());
         let selected_idx = self.selected.min(count.saturating_sub(1));
         let mode_label = if self.generation_mode == 0 {
             "文生图"
         } else {
             "图生图"
         };
-        let title_base = if is_demo {
-            "海岸灯塔 · 示例批次".to_string()
+        let batch_title = if has_results {
+            let title_base = short_label(self.prompt.trim(), 26);
+            if title_base.is_empty() {
+                "未命名批次".to_string()
+            } else {
+                title_base
+            }
         } else {
-            short_label(self.prompt.trim(), 26)
+            "还没有生成结果".to_string()
         };
-        let batch_title = if title_base.is_empty() {
-            "未命名批次".to_string()
-        } else {
-            title_base
-        };
-        let subtitle = if is_demo {
-            "内置示例预览 · 生成新图片后展示真实结果".to_string()
-        } else {
+        let subtitle = if has_results {
             format!(
                 "{} · {} · {} · 共 {} 张",
                 self.model,
                 mode_label,
-                self.size.replace('x', " × "),
+                size_display_text(&self.size),
                 count
             )
+        } else {
+            "在左侧输入提示词并点击生成，结果会自动保存在这里".to_string()
         };
         let busy = self.generation_busy;
         let compare_mode = self.studio_compare;
         let status_note = self.generation_status.clone();
         let notice = self.generated_notice.clone();
         let model_name = self.model.clone();
-        let size_label = self.size.replace('x', " × ");
+        let size_label = size_display_text(&self.size);
 
         let mut choose_idx: Option<usize> = None;
         let mut preview_idx: Option<usize> = None;
@@ -2612,46 +3667,38 @@ impl Workbench {
                                     .line_clamp(1)
                                     .w_fill();
                             });
-                            if is_demo {
-                                ui.row()
-                                    .px(10)
-                                    .py(4)
-                                    .rounded(6)
-                                    .bg(ACCENT_DARK)
-                                    .children(|ui| {
-                                        ui.text("示例预览").text_size(12).text_color(ACCENT);
-                                    });
-                            }
-                            if ui.with_theme(btn_theme, |ui| {
-                                ui.button("查看原图")
-                                    .icon(IconName::Eye)
-                                    .variant(cpui::ButtonVariant::Secondary)
-                                    .small()
-                                    .clicked()
-                            }) {
-                                preview_idx = Some(selected_idx);
-                            }
-                            let label = if compare_mode {
-                                "返回网格"
-                            } else {
-                                "四图对比"
-                            };
-                            let clicked = ui.with_theme(
-                                if compare_mode {
-                                    compare_theme
-                                } else {
-                                    btn_theme
-                                },
-                                |ui| {
-                                    ui.button(label)
-                                        .icon(IconName::Table)
+                            if has_results {
+                                if ui.with_theme(btn_theme, |ui| {
+                                    ui.button("查看原图")
+                                        .icon(IconName::Eye)
                                         .variant(cpui::ButtonVariant::Secondary)
                                         .small()
                                         .clicked()
-                                },
-                            );
-                            if clicked {
-                                compare_toggled = true;
+                                }) {
+                                    preview_idx = Some(selected_idx);
+                                }
+                                let label = if compare_mode {
+                                    "返回网格"
+                                } else {
+                                    "四图对比"
+                                };
+                                let clicked = ui.with_theme(
+                                    if compare_mode {
+                                        compare_theme
+                                    } else {
+                                        btn_theme
+                                    },
+                                    |ui| {
+                                        ui.button(label)
+                                            .icon(IconName::Table)
+                                            .variant(cpui::ButtonVariant::Secondary)
+                                            .small()
+                                            .clicked()
+                                    },
+                                );
+                                if clicked {
+                                    compare_toggled = true;
+                                }
                             }
                         });
 
@@ -2691,135 +3738,165 @@ impl Workbench {
                 let img_box_w = (col_w - 24.0).max(120.0);
                 let img_h: f32 = if max_cols >= 4 { 200.0 } else { 210.0 };
 
-                ui.scroll().w_fill().h_fill().px(24).pb(16).children(|ui| {
-                    ui.grid_cols(max_cols as u32)
-                        .w_fill()
-                        .gap(14)
-                        .children(|ui| {
-                            for (idx, image) in bitmaps.iter().take(count).enumerate() {
-                                let selected = idx == selected_idx;
-                                let tag = if idx < 10 {
-                                    ((b'A' + idx as u8) as char).to_string()
-                                } else {
-                                    (idx + 1).to_string()
-                                };
-                                let (dw, dh) = fit_image_size(image, img_box_w, img_h);
-                                let card =
-                                    ui.column().w_fill().gap(10).p(12).rounded(12).bg(SURFACE);
-                                let card = if selected {
-                                    card.border(2, ACCENT)
-                                } else {
-                                    card.border(1, BORDER)
-                                };
-                                let (_, response) = card.children_with_response(|ui| {
-                                    ui.column()
-                                        .w_fill()
-                                        .h(img_h)
-                                        .rounded(8)
-                                        .bg(Color::hex(0x0E0F12))
-                                        .items_center()
-                                        .justify_center()
-                                        .children(|ui| {
-                                            ui.image(image)
-                                                .size(dw, dh)
-                                                .alt(format!("生成结果变体 {tag}"));
-                                        });
-                                    ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                        ui.row()
-                                            .size(24, 24)
-                                            .rounded(6)
-                                            .justify_center()
+                if has_results {
+                    ui.scroll().w_fill().h_fill().px(24).pb(16).children(|ui| {
+                        ui.grid_cols(max_cols as u32)
+                            .w_fill()
+                            .gap(14)
+                            .children(|ui| {
+                                for (idx, image) in bitmaps.iter().take(count).enumerate() {
+                                    let selected = idx == selected_idx;
+                                    let tag = if idx < 10 {
+                                        ((b'A' + idx as u8) as char).to_string()
+                                    } else {
+                                        (idx + 1).to_string()
+                                    };
+                                    let (dw, dh) = fit_image_size(image, img_box_w, img_h);
+                                    let card =
+                                        ui.column().w_fill().gap(10).p(12).rounded(12).bg(SURFACE);
+                                    let card = if selected {
+                                        card.border(2, ACCENT)
+                                    } else {
+                                        card.border(1, BORDER)
+                                    };
+                                    let (_, response) = card.children_with_response(|ui| {
+                                        ui.column()
+                                            .w_fill()
+                                            .h(img_h)
+                                            .rounded(8)
+                                            .bg(Color::hex(0x0E0F12))
                                             .items_center()
-                                            .bg(if selected { ACCENT } else { MUTED })
+                                            .justify_center()
                                             .children(|ui| {
-                                                ui.text(&tag)
-                                                    .font_semibold()
-                                                    .text_size(12)
-                                                    .text_color(if selected {
-                                                        Color::hex(0x201C3B)
-                                                    } else {
-                                                        TEXT
-                                                    });
+                                                ui.image(image)
+                                                    .size(dw, dh)
+                                                    .alt(format!("生成结果变体 {tag}"));
                                             });
-                                        ui.text(if selected { "已选" } else { "变体" })
-                                            .text_size(13)
-                                            .text_color(if selected { ACCENT } else { SUBTEXT });
-                                        ui.spacer();
-                                        if ui.with_theme(btn_theme, |ui| {
-                                            ui.button("预览大图")
-                                                .icon(IconName::Eye)
-                                                .icon_only()
-                                                .ghost()
-                                                .small()
-                                                .tooltip("查看原图")
-                                                .clicked()
-                                        }) {
-                                            preview_idx = Some(idx);
-                                        }
-                                        if ui.with_theme(btn_theme, |ui| {
-                                            ui.button("作参考图")
-                                                .icon(IconName::Image)
-                                                .icon_only()
-                                                .ghost()
-                                                .small()
-                                                .tooltip("设为参考图继续创作")
-                                                .clicked()
-                                        }) {
-                                            ref_idx = Some(idx);
-                                        }
+                                        ui.row().w_fill().items_center().gap(8).children(|ui| {
+                                            ui.row()
+                                                .size(24, 24)
+                                                .rounded(6)
+                                                .justify_center()
+                                                .items_center()
+                                                .bg(if selected { ACCENT } else { MUTED })
+                                                .children(|ui| {
+                                                    ui.text(&tag)
+                                                        .font_semibold()
+                                                        .text_size(12)
+                                                        .text_color(if selected {
+                                                            Color::hex(0x201C3B)
+                                                        } else {
+                                                            TEXT
+                                                        });
+                                                });
+                                            ui.text(if selected { "已选" } else { "变体" })
+                                                .text_size(13)
+                                                .text_color(if selected {
+                                                    ACCENT
+                                                } else {
+                                                    SUBTEXT
+                                                });
+                                            ui.spacer();
+                                            if ui.with_theme(btn_theme, |ui| {
+                                                ui.button("预览大图")
+                                                    .icon(IconName::Eye)
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("查看原图")
+                                                    .clicked()
+                                            }) {
+                                                preview_idx = Some(idx);
+                                            }
+                                            if ui.with_theme(btn_theme, |ui| {
+                                                ui.button("作参考图")
+                                                    .icon(IconName::Image)
+                                                    .icon_only()
+                                                    .ghost()
+                                                    .small()
+                                                    .tooltip("设为参考图继续创作")
+                                                    .clicked()
+                                            }) {
+                                                ref_idx = Some(idx);
+                                            }
+                                        });
                                     });
-                                });
-                                if response.clicked() {
-                                    choose_idx = Some(idx);
+                                    if response.clicked() {
+                                        choose_idx = Some(idx);
+                                    }
                                 }
-                            }
-                        });
-                });
+                            });
+                    });
+                } else {
+                    ui.column().w_fill().h_fill().px(24).pb(16).children(|ui| {
+                        ui.column()
+                            .w_fill()
+                            .h_fill()
+                            .gap(10)
+                            .rounded(12)
+                            .bg(SURFACE)
+                            .border(1, BORDER)
+                            .items_center()
+                            .justify_center()
+                            .children(|ui| {
+                                ui.icon(IconName::Image).size(36).text_color(SUBTEXT);
+                                ui.text("还没有生成结果")
+                                    .font_semibold()
+                                    .text_size(16)
+                                    .text_color(TEXT);
+                                ui.text("在左侧输入提示词并点击生成，结果会自动保存在这里")
+                                    .text_size(13)
+                                    .text_color(SUBTEXT);
+                            });
+                    });
+                }
 
                 ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
-                ui.column().w_fill().px(24).py(14).children(|ui| {
-                    ui.row().w_fill().items_center().gap(12).children(|ui| {
-                        ui.column().w_fill().gap(3).children(|ui| {
-                            let tag = if selected_idx < 10 {
-                                ((b'A' + selected_idx as u8) as char).to_string()
-                            } else {
-                                (selected_idx + 1).to_string()
-                            };
-                            ui.text(format!("已选 {tag} · {model_name} · {size_label}"))
-                                .text_size(13)
-                                .text_color(SUBTEXT)
-                                .line_clamp(1);
-                            if let Some(note) = &notice {
-                                ui.text(note).text_size(12).text_color(GREEN).line_clamp(1);
+                if has_results {
+                    ui.column().w_fill().px(24).py(14).children(|ui| {
+                        ui.row().w_fill().items_center().gap(12).children(|ui| {
+                            ui.column().w_fill().gap(3).children(|ui| {
+                                let tag = if selected_idx < 10 {
+                                    ((b'A' + selected_idx as u8) as char).to_string()
+                                } else {
+                                    (selected_idx + 1).to_string()
+                                };
+                                ui.text(format!("已选 {tag} · {model_name} · {size_label}"))
+                                    .text_size(13)
+                                    .text_color(SUBTEXT)
+                                    .line_clamp(1);
+                                if let Some(note) = &notice {
+                                    ui.text(note).text_size(12).text_color(GREEN).line_clamp(1);
+                                }
+                            });
+                            if count > 1
+                                && ui.with_theme(btn_theme, |ui| {
+                                    ui.button("全部入画布")
+                                        .variant(cpui::ButtonVariant::Secondary)
+                                        .clicked()
+                                })
+                            {
+                                add_all_to_canvas = true;
                             }
-                        });
-                        if count > 1
-                            && ui.with_theme(btn_theme, |ui| {
-                                ui.button("全部入画布")
+                            if ui.with_theme(btn_theme, |ui| {
+                                ui.button("作参考图")
+                                    .icon(IconName::Image)
                                     .variant(cpui::ButtonVariant::Secondary)
                                     .clicked()
-                            })
-                        {
-                            add_all_to_canvas = true;
-                        }
-                        if ui.with_theme(btn_theme, |ui| {
-                            ui.button("作参考图")
-                                .icon(IconName::Image)
-                                .variant(cpui::ButtonVariant::Secondary)
-                                .clicked()
-                        }) {
-                            ref_idx = Some(selected_idx);
-                        }
-                        if ui.with_theme(btn_theme, |ui| {
-                            ui.button("放入画布")
-                                .icon(IconName::PanelRight)
-                                .primary()
-                                .clicked()
-                        }) {
-                            add_selected_to_canvas = true;
-                        }
+                            }) {
+                                ref_idx = Some(selected_idx);
+                            }
+                            if ui.with_theme(btn_theme, |ui| {
+                                ui.button("放入画布")
+                                    .icon(IconName::PanelRight)
+                                    .primary()
+                                    .clicked()
+                            }) {
+                                add_selected_to_canvas = true;
+                            }
+                        });
                     });
-                });
+                }
             });
         });
 
@@ -2836,6 +3913,7 @@ impl Workbench {
                 (idx + 1).to_string()
             };
             self.preview_item = Some((image.clone(), format!("{batch_title} · 变体 {tag}")));
+            self.raise_windows.push(preview_window_id());
         }
         if let Some(idx) = ref_idx {
             self.selected = idx;
@@ -2857,6 +3935,7 @@ impl Workbench {
 
     fn draw_parameter_panel(&mut self, ui: &mut Ui<'_>) {
         self.normalize_model_for_channel();
+        let supported_res = self.normalize_resolution_for_channel();
         let reference_names = self.reference_names.clone();
         let reference_bitmaps = self.reference_bitmaps.clone();
         let mention_query = self.prompt_mention_query();
@@ -2887,7 +3966,7 @@ impl Workbench {
         let quantity = self.quantity_count();
         let busy = self.generation_busy;
         let has_channel = !self.store.state.channels.is_empty();
-        let size_px_text = self.size.replace('x', " × ");
+        let size_px_text = size_display_text(&self.size);
         let model_label = self
             .selected_channel_config()
             .map(|channel| channel.model)
@@ -2900,22 +3979,9 @@ impl Workbench {
             .iter()
             .map(|channel| (channel.name.clone(), channel.name.clone()))
             .collect::<Vec<_>>();
-        let res_choices = [
-            ("1K".to_string(), "1K"),
-            ("2K".to_string(), "2K"),
-            ("4K".to_string(), "4K"),
-            ("8K".to_string(), "8K"),
-        ];
-        let qty_choices = [
-            ("1 张".to_string(), "1 张"),
-            ("2 张".to_string(), "2 张"),
-            ("3 张".to_string(), "3 张"),
-            ("5 张".to_string(), "5 张"),
-            ("自定义".to_string(), "自定义"),
-        ];
         let mut channel_value = self.channel.clone();
-        let mut selected_res = self.resolution.clone();
-        let mut selected_qty = self.quantity.clone();
+        let resolution_now = self.resolution.clone();
+        let quantity_now = self.quantity.clone();
         let more_summary = format!(
             "{} · {}",
             quality_short_label(&self.quality),
@@ -2926,6 +3992,14 @@ impl Workbench {
         let quality_now = self.quality.clone();
         let format_now = self.output_format.clone();
         let aspect_now = self.aspect_ratio.clone();
+        let ratio_hint_text = match aspect_now.as_str() {
+            "custom" => format!(
+                "自定义比例 {}",
+                custom_ratio_label(&self.custom_ratio_w, &self.custom_ratio_h)
+            ),
+            "auto" => "跟随提示词或参考图".to_string(),
+            other => format!("当前比例 {other}"),
+        };
         let custom_qty_visible = self.quantity == "自定义";
 
         let gen_label = if busy {
@@ -2949,7 +4023,10 @@ impl Workbench {
             } else {
                 self.generated_notice.clone().map(|note| (note, GREEN))
             };
-        let generate_shortcut = ui.shortcut_pressed(Shortcut::command(Key::Enter));
+        let generate_shortcut = ui.shortcut_pressed(Shortcut::command(Key::Enter))
+            && !self.show_template
+            && !self.show_prompt_editor
+            && !self.show_project_form;
 
         let mut mode_changed = false;
         let mut aspect_action: Option<String> = None;
@@ -2965,7 +4042,8 @@ impl Workbench {
         let mut open_interface_settings = false;
         let mut open_file_dialog = false;
         let mut more_toggled = false;
-        let mut custom_size_changed = false;
+        let mut custom_ratio_changed = false;
+        let mut custom_ratio_submitted = false;
         let mut custom_quantity_changed = false;
         let mut prompt_changed = false;
         let mut generate_clicked = false;
@@ -3221,110 +4299,213 @@ impl Workbench {
                             }
                         });
 
-                        // 画面比例：无描边柔和色块 + 像素尺寸挂在标签右侧
+                        // 画面比例：按比例绘制的形状图标卡片 + 自定义比例（W : H）/ 自动比例
                         ui.column().w_fill().gap(8).children(|ui| {
-                            param_label_row(ui, "画面比例", &format!("{size_px_text} px"));
-                            ui.grid_cols(4).w_fill().gap(6).children(|ui| {
-                                for ratio in
-                                    ["1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "custom"]
-                                {
-                                    let active = aspect_now == ratio;
-                                    let text = if ratio == "custom" {
-                                        "自定义"
-                                    } else {
-                                        ratio
-                                    };
-                                    if ui.with_theme(param_chip_theme(base_theme, active), |ui| {
-                                        ui.button(text)
-                                            .variant(cpui::ButtonVariant::Secondary)
-                                            .small()
-                                            .w_fill()
-                                            .clicked()
-                                    }) {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text("画面比例")
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(TEXT);
+                                ui.spacer();
+                                ui.text(&ratio_hint_text)
+                                    .text_size(12)
+                                    .text_color(SUBTEXT)
+                                    .line_clamp(1);
+                            });
+                            ui.grid_cols(4).w_fill().gap(7).children(|ui| {
+                                for ratio in RATIO_PRESETS {
+                                    if let Some((rw, rh)) = ratio_icon_dims(ratio)
+                                        && ratio_card(
+                                            ui,
+                                            ratio,
+                                            ratio,
+                                            RatioTileIcon::Shape(rw, rh),
+                                            aspect_now == ratio,
+                                            38.0,
+                                            12.0,
+                                        )
+                                    {
                                         aspect_action = Some(ratio.into());
                                     }
                                 }
+                                if ratio_card(
+                                    ui,
+                                    "自定义",
+                                    "自定义",
+                                    RatioTileIcon::Dashed,
+                                    aspect_now == "custom",
+                                    38.0,
+                                    12.0,
+                                ) {
+                                    aspect_action = Some("custom".into());
+                                }
+                                if aspect_now == "custom" {
+                                    // 第 3 列宽比例输入、第 4 列「: + 高比例」输入，下一行自动换行放「自动」
+                                    let w_response = ui.with_theme(control_theme, |ui| {
+                                        ui.text_input(&mut self.custom_ratio_w)
+                                            .aria_label("自定义比例宽")
+                                            .placeholder("宽")
+                                            .w_fill()
+                                            .response()
+                                    });
+                                    if w_response.changed() {
+                                        custom_ratio_changed = true;
+                                    }
+                                    if w_response.submitted() {
+                                        custom_ratio_submitted = true;
+                                    }
+                                    ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                        ui.text(":").text_size(13).text_color(SUBTEXT);
+                                        let h_response = ui.with_theme(control_theme, |ui| {
+                                            ui.text_input(&mut self.custom_ratio_h)
+                                                .aria_label("自定义比例高")
+                                                .placeholder("高")
+                                                .w_fill()
+                                                .response()
+                                        });
+                                        if h_response.changed() {
+                                            custom_ratio_changed = true;
+                                        }
+                                        if h_response.submitted() {
+                                            custom_ratio_submitted = true;
+                                        }
+                                    });
+                                }
+                                if ratio_card(
+                                    ui,
+                                    "自动",
+                                    "自动",
+                                    RatioTileIcon::Dashed,
+                                    aspect_now == "auto",
+                                    38.0,
+                                    12.0,
+                                ) {
+                                    aspect_action = Some("auto".into());
+                                }
                             });
-                            if aspect_now == "custom" {
-                                ui.row().w_fill().gap(8).items_center().children(|ui| {
-                                    if ui.with_theme(control_theme, |ui| {
-                                        ui.text_input(&mut self.custom_width).w_fill().changed()
-                                    }) {
-                                        custom_size_changed = true;
+                        });
+
+                        // 分辨率：仅显示当前接口在设置中勾选的支持粒度，右侧实时显示计算像素
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.row().w_fill().items_center().children(|ui| {
+                                ui.text("分辨率")
+                                    .text_size(13)
+                                    .font_semibold()
+                                    .text_color(TEXT);
+                                ui.spacer();
+                                ui.text(if size_px_text == "自动尺寸" {
+                                    "由模型自动决定".to_string()
+                                } else {
+                                    format!("{size_px_text} px")
+                                })
+                                .text_size(12)
+                                .text_color(SUBTEXT);
+                            });
+                            ui.grid_cols(4).w_fill().gap(7).children(|ui| {
+                                for res in &supported_res {
+                                    if ratio_card(
+                                        ui,
+                                        res.as_str(),
+                                        res.as_str(),
+                                        RatioTileIcon::None,
+                                        resolution_now == res.as_str(),
+                                        38.0,
+                                        13.0,
+                                    ) {
+                                        resolution_action = Some(res.clone());
                                     }
-                                    ui.text("×").text_size(12).text_color(SUBTEXT);
-                                    if ui.with_theme(control_theme, |ui| {
-                                        ui.text_input(&mut self.custom_height).w_fill().changed()
-                                    }) {
-                                        custom_size_changed = true;
+                                }
+                            });
+                            ui.text(format!("当前接口支持 {}", supported_res.join(" / ")))
+                                .text_size(11)
+                                .text_color(SUBTEXT.alpha(0.65));
+                        });
+
+                        // 数量：色块选择 + 自定义输入
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.text("数量")
+                                .text_size(13)
+                                .font_semibold()
+                                .text_color(TEXT);
+                            ui.grid_cols(5).w_fill().gap(6).children(|ui| {
+                                for qty in ["1 张", "2 张", "3 张", "5 张", "自定义"] {
+                                    if ratio_card(
+                                        ui,
+                                        qty,
+                                        qty,
+                                        RatioTileIcon::None,
+                                        quantity_now == qty,
+                                        34.0,
+                                        12.0,
+                                    ) {
+                                        quantity_action = Some(qty.into());
                                     }
+                                }
+                            });
+                            if custom_qty_visible {
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    if ui.with_theme(control_theme, |ui| {
+                                        ui.text_input(&mut self.custom_quantity)
+                                            .aria_label("自定义数量")
+                                            .w_fill()
+                                            .changed()
+                                    }) {
+                                        custom_quantity_changed = true;
+                                    }
+                                    ui.text("张").text_size(11).text_color(SUBTEXT);
                                 });
                             }
                         });
 
-                        // 分辨率与数量：并排两列下拉（对齐设计稿「画幅 | 数量」紧凑双列）
-                        ui.row().w_fill().gap(12).items_start().children(|ui| {
-                            ui.column().w_fill().gap(8).children(|ui| {
-                                param_label_row(ui, "分辨率", "");
-                                if ui.with_theme(control_theme, |ui| {
-                                    ui.select(&mut selected_res, &res_choices)
+                        // 更多设置：折叠头与「分辨率」「数量」左边距、字号、右侧摘要样式对齐
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            let mut more_btn_theme = ghost_theme;
+                            more_btn_theme.control_height = 22.0;
+                            more_btn_theme.control_height_sm = 22.0;
+                            let more_clicked = ui.stack().w_fill().h(22).children(|ui| {
+                                let more_response = ui.with_theme(more_btn_theme, |ui| {
+                                    ui.button("")
+                                        .aria_label("更多设置")
+                                        .ghost()
                                         .w_fill()
-                                        .changed()
-                                }) {
-                                    resolution_action = Some(selected_res.clone());
-                                }
-                            });
-                            ui.column().w_fill().gap(8).children(|ui| {
-                                param_label_row(ui, "数量", "");
-                                if ui.with_theme(control_theme, |ui| {
-                                    ui.select(&mut selected_qty, &qty_choices)
-                                        .w_fill()
-                                        .changed()
-                                }) {
-                                    quantity_action = Some(selected_qty.clone());
-                                }
-                                if custom_qty_visible {
-                                    ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                        if ui.with_theme(control_theme, |ui| {
-                                            ui.text_input(&mut self.custom_quantity)
-                                                .w_fill()
-                                                .changed()
-                                        }) {
-                                            custom_quantity_changed = true;
-                                        }
-                                        ui.text("张").text_size(11).text_color(SUBTEXT);
-                                    });
-                                }
-                            });
-                        });
-
-                        // 更多设置：折叠头 + 同款柔和色块
-                        ui.column().w_fill().gap(12).children(|ui| {
-                            ui.row()
-                                .w_fill()
-                                .items_center()
-                                .rounded(8)
-                                .px(4)
-                                .py(4)
-                                .children(|ui| {
-                                    if ui.with_theme(ghost_theme, |ui| {
-                                        ui.button("更多设置")
-                                            .icon(if more_open {
+                                        .response()
+                                });
+                                let more_hovered = more_response.hovered();
+                                let summary_text = more_summary.clone();
+                                ui.canvas(Sizing::FILL, 22.0).pointer_events_none().paint(
+                                    move |p| {
+                                        let (w, h) = p.size();
+                                        let accent_or_sub =
+                                            if more_hovered { ACCENT } else { SUBTEXT };
+                                        let label_font =
+                                            cpui::Font::ui(13.0).weight(cpui::FontWeight::SEMIBOLD);
+                                        let label_w = p.measure(label_font, "更多设置");
+                                        let text_y = h * 0.5 - 13.0 * 0.62;
+                                        p.text(label_font, (0.0, text_y), "更多设置", TEXT);
+                                        p.icon(
+                                            if more_open {
                                                 IconName::ChevronUp
                                             } else {
                                                 IconName::ChevronDown
-                                            })
-                                            .ghost()
-                                            .small()
-                                            .clicked()
-                                    }) {
-                                        more_toggled = true;
-                                    }
-                                    ui.spacer();
-                                    ui.text(&more_summary)
-                                        .text_size(11)
-                                        .text_color(SUBTEXT.alpha(0.78));
-                                });
+                                            },
+                                            Rect::new(label_w + 7.0, (h - 13.0) * 0.5, 13.0, 13.0),
+                                            accent_or_sub,
+                                        );
+                                        let summary_font = cpui::Font::ui(12.0);
+                                        let summary_w = p.measure(summary_font, &summary_text);
+                                        p.text(
+                                            summary_font,
+                                            ((w - summary_w).max(0.0), text_y + 0.5),
+                                            summary_text,
+                                            SUBTEXT,
+                                        );
+                                    },
+                                );
+                                more_response.clicked()
+                            });
+                            if more_clicked {
+                                more_toggled = true;
+                            }
                             if more_open {
                                 ui.column().w_fill().gap(14).children(|ui| {
                                     ui.column().w_fill().gap(8).children(|ui| {
@@ -3435,6 +4616,7 @@ impl Workbench {
         if mode_changed || channel_changed {
             if channel_changed {
                 self.channel = channel_value;
+                self.normalize_resolution_for_channel();
             }
             self.save();
         }
@@ -3475,8 +4657,10 @@ impl Workbench {
         if let Some(quantity) = quantity_action {
             self.set_quantity(&quantity);
         }
-        if custom_size_changed {
-            self.set_custom_size();
+        if custom_ratio_submitted {
+            self.commit_custom_ratio_input();
+        } else if custom_ratio_changed {
+            self.set_custom_ratio_input();
         }
         if custom_quantity_changed {
             self.custom_quantity = self
@@ -3495,10 +4679,11 @@ impl Workbench {
         }
         if open_template_dialog {
             self.show_template = true;
+            self.raise_windows.push(template_picker_window_id());
         }
         if open_interface_settings {
             self.settings_section = "接口".into();
-            self.show_settings = true;
+            self.open_settings_window(ui);
         }
         if generate_requested {
             self.start_generation();
@@ -3554,15 +4739,17 @@ impl Workbench {
     }
 
     fn start_generation_with_reference(&mut self, reference_override: Option<PathBuf>) {
-        self.start_generation_with_reference_and_mask(reference_override, None);
+        self.start_generation_with_options(reference_override, None, None, None);
     }
 
-    fn start_generation_with_reference_and_mask(
+    fn start_generation_with_options(
         &mut self,
         reference_override: Option<PathBuf>,
         mask_override: Option<Vec<u8>>,
+        channel_override: Option<Channel>,
+        model_override: Option<String>,
     ) {
-        let Some(channel) = self.selected_channel_config() else {
+        let Some(channel) = channel_override.or_else(|| self.selected_channel_config()) else {
             self.generation_status = Some("请先在设置 › 接口中添加并选择接口".into());
             self.generated_notice = Some("尚未配置生图接口".into());
             return;
@@ -3570,8 +4757,13 @@ impl Workbench {
         let quantity = self.quantity_count();
         let provider = channel.name.clone();
         let prompt = self.prompt.clone();
-        let model = self.model.clone();
-        let api_model = self.resolved_api_model(&channel);
+        let model_override = model_override
+            .map(|m| m.trim().to_owned())
+            .filter(|m| !m.is_empty());
+        let api_model = model_override
+            .clone()
+            .unwrap_or_else(|| self.resolved_api_model(&channel));
+        let model = model_override.unwrap_or_else(|| self.model.clone());
         let reference_paths = if self.generation_mode == 1 {
             reference_override
                 .map(|path| vec![path])
@@ -3585,20 +4777,11 @@ impl Workbench {
         }
         let key = CredentialStore::get(&channel.id);
         let Some(api_key) = key else {
-            self.save();
-            let demo_count = quantity.min(self.local_assets.len());
-            self.db.record_batch(
-                &self.prompt,
-                &self.channel,
-                &self.model,
-                quantity,
-                &self.local_assets[..demo_count],
-            );
-            if demo_count > 0 {
-                self.append_canvas_result_nodes(&self.model.clone(), 0, demo_count);
-            }
-            self.generated_notice = Some(format!("已保存 {quantity} 张本地示例结果"));
-            self.generation_status = Some("未设置通道密钥，当前使用本地演示素材".into());
+            self.generation_status = Some(format!(
+                "{} 尚未设置 API Key，请到「设置 › 接口」填写密钥后再生成",
+                channel.name
+            ));
+            self.generated_notice = None;
             return;
         };
         if mask_override.is_some()
@@ -3611,6 +4794,22 @@ impl Workbench {
                 Some("当前 Gemini 接口不支持局部蒙版重绘，请切换到 OpenAI 兼容接口".into());
             return;
         }
+        let supported_granularities = channel.supported_granularities();
+        let request_resolution = if supported_granularities
+            .iter()
+            .any(|value| value == &self.resolution)
+        {
+            self.resolution.clone()
+        } else {
+            supported_granularities[0].clone()
+        };
+        let request_size = dimensions_for_ratio_resolution_custom(
+            &self.aspect_ratio,
+            &self.custom_ratio_w,
+            &self.custom_ratio_h,
+            &request_resolution,
+        );
+        let request_aspect_ratio = self.gemini_aspect_ratio_value();
         let request = api::ImageRequest {
             base_url: channel.base_url.clone(),
             api_key,
@@ -3618,7 +4817,9 @@ impl Workbench {
             model: api_model.clone(),
             prompt: prompt.clone(),
             quantity,
-            size: self.size.clone(),
+            size: request_size,
+            aspect_ratio: request_aspect_ratio,
+            image_size: request_resolution,
             quality: api_model
                 .starts_with("gpt-image-")
                 .then(|| self.quality.clone()),
@@ -3749,6 +4950,7 @@ impl Workbench {
             return;
         }
         let batch_id = Uuid::new_v4().simple().to_string();
+        let _ = fs::create_dir_all(self.current_assets_dir());
         let mut paths = Vec::new();
         let mut decoded = Vec::new();
         for (index, image) in results.iter().enumerate() {
@@ -3760,9 +4962,7 @@ impl Workbench {
                 "png"
             };
             let path = self
-                .store
-                .root
-                .join("assets")
+                .current_assets_dir()
                 .join(format!("{batch_id}-{index}.{extension}"));
             if fs::write(&path, &image.bytes).is_ok()
                 && let Some(bitmap) = decode_bitmap(&image.bytes, &image.mime_type)
@@ -3771,18 +4971,8 @@ impl Workbench {
                 paths.push(path);
             }
         }
-        for (index, bitmap) in decoded.iter().take(4).cloned().enumerate() {
-            match index {
-                0 => self.image_a = bitmap,
-                1 => self.image_b = bitmap,
-                2 => self.image_c = bitmap,
-                3 => self.image_d = bitmap,
-                _ => {}
-            }
-        }
         self.studio_paths = paths.clone();
         self.studio_bitmaps = decoded;
-        self.studio_is_demo = false;
         self.selected = 0;
         let first_asset_index = self.local_assets.len();
         self.local_assets.extend(paths.iter().cloned());
@@ -3820,15 +5010,19 @@ impl Workbench {
         self.canvas_scene.zoom = self.canvas_zoom;
         self.canvas_scene.pan_x = self.canvas_pan.0;
         self.canvas_scene.pan_y = self.canvas_pan.1;
-        self.db.save_canvas_scene(&self.canvas_scene);
+        if self.active_project.is_some() {
+            self.persist_active_project();
+        } else {
+            self.db.save_canvas_scene(&self.canvas_scene);
+        }
     }
 
     fn draw_canvas(&mut self, ui: &mut Ui<'_>) {
         self.refresh_canvas_bitmap_cache();
-        let blocked = self.show_settings
-            || self.preview_item.is_some()
-            || self.show_local_redraw
-            || ui.is_dialog_open("canvas-ai");
+        let blocked = self.show_local_redraw
+            || self.show_project_form
+            || self.show_canvas_ai
+            || self.pending_delete.is_some();
         if !blocked {
             self.canvas_files(ui);
         }
@@ -3854,15 +5048,15 @@ impl Workbench {
                             })
                             .is_some()
                     });
-                    let nav_open = self.draw_canvas_navigation(ui, view);
+                    self.draw_canvas_view_controls(ui, view);
                     let dock_open = self.draw_canvas_dock(ui, view, &mut action);
-                    if !context_open && !dock_open && !nav_open && self.canvas_drag.is_none() {
+                    if !context_open && !dock_open && self.canvas_drag.is_none() {
                         ui.key("selection-bar", |ui| {
                             self.draw_canvas_selection_bar(ui, view, &mut action)
                         });
                     }
                     if !blocked && self.canvas_drag.is_none() {
-                        if action.is_none() && !context_open && !dock_open && !nav_open {
+                        if action.is_none() && !context_open && !dock_open {
                             action = self.canvas_shortcuts(ui);
                         }
                         if let Some(action) = action {
@@ -3871,8 +5065,6 @@ impl Workbench {
                     }
                 });
             });
-        self.draw_canvas_ai_dialog(ui);
-        self.draw_local_redraw_editor(ui);
     }
 
     fn draw_canvas_surface(&self, ui: &mut Ui<'_>) -> cpui::Response {
@@ -4013,31 +5205,7 @@ impl Workbench {
         p.text(font, (r.x + 20.0, y), label, ACCENT);
     }
 
-    fn draw_canvas_navigation(&mut self, ui: &mut Ui<'_>, view: CanvasPoint) -> bool {
-        let (navigation_open, _) = canvas_bar(ui)
-            .left(16)
-            .top(12)
-            .children_with_response(|ui| {
-                let nav = ui
-                    .button("无限画布")
-                    .icon(&self.logo)
-                    .icon_end(IconName::ChevronDown)
-                    .ghost()
-                    .response();
-                ui.dropdown_menu(&nav)
-                    .children(|ui| {
-                        for (page, icon) in [
-                            (Page::Studio, IconName::Sparkle),
-                            (Page::History, IconName::Clock),
-                            (Page::Prompts, IconName::Bookmark),
-                        ] {
-                            if ui.menu_item(page.title()).icon(icon).clicked() {
-                                self.page = page;
-                            }
-                        }
-                    })
-                    .is_some()
-            });
+    fn draw_canvas_view_controls(&mut self, ui: &mut Ui<'_>, view: CanvasPoint) {
         canvas_bar(ui)
             .top(12)
             .left((view.0 - 245.0) * 0.5)
@@ -4074,25 +5242,44 @@ impl Workbench {
                     self.fit_canvas_view(view);
                 }
             });
+        let project_name = self
+            .active_project
+            .as_ref()
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "默认画布".into());
         canvas_bar(ui)
-            .right(16)
+            .left(16)
             .top(12)
             .children_with_response(|ui| {
-                ui.row().items_center().gap(6).px(8).children(|ui| {
-                    if self.generation_busy {
-                        ui.spinner();
-                        ui.text("生成中…").text_color(ACCENT).text_size(12);
-                    } else {
-                        ui.icon(IconName::Database).size(15).text_color(GREEN);
-                        ui.text("本地模式").text_color(GREEN).text_size(12);
-                    }
-                });
-                canvas_divider(ui);
-                if canvas_icon(ui, IconName::Gear, "设置", true).clicked() {
-                    self.show_settings = true;
-                }
+                ui.row()
+                    .h(36)
+                    .px(10)
+                    .gap(8)
+                    .rounded(8)
+                    .items_center()
+                    .children(|ui| {
+                        ui.icon(IconName::Folder).size(14).text_color(ACCENT);
+                        ui.text(short_label(&project_name, 12))
+                            .text_size(13)
+                            .text_color(TEXT)
+                            .line_clamp(1);
+                        if ui
+                            .button("项目列表")
+                            .icon(IconName::ArrowLeft)
+                            .ghost()
+                            .small()
+                            .tooltip("返回项目列表，切换或新建项目")
+                            .clicked()
+                        {
+                            self.persist_active_project();
+                            self.page = Page::Projects;
+                        }
+                        if self.generation_busy {
+                            ui.spinner();
+                            ui.text("生成中…").text_color(ACCENT).text_size(12);
+                        }
+                    });
             });
-        navigation_open
     }
 
     fn draw_canvas_dock(
@@ -4156,9 +5343,13 @@ impl Workbench {
                 let add = canvas_dock_button(ui, IconName::Image, "新增节点", false);
                 ui.tooltip(&add, "从工作台当前结果新增图片节点");
                 if add.clicked() {
-                    let (images, _, _) = self.current_studio_batch();
-                    if let Some(path) = images.get(self.selected).or(images.first()) {
-                        self.put_paths_on_canvas(std::slice::from_ref(path), "工作台图片");
+                    let path = self
+                        .studio_paths
+                        .get(self.selected)
+                        .or_else(|| self.studio_paths.first())
+                        .cloned();
+                    if let Some(path) = path {
+                        self.put_paths_on_canvas(std::slice::from_ref(&path), "工作台图片");
                     }
                 }
                 if canvas_dock_button(ui, IconName::Sparkle, "生成图片", false).clicked() {
@@ -4179,17 +5370,30 @@ impl Workbench {
                     .side(cpui::Side::Top)
                     .align(cpui::Align::Center)
                     .children(|ui| {
-                        let export = ui.menu_item("导出项目").icon(IconName::Upload).clicked();
-                        let import = ui
-                            .menu_item("导入最近的项目")
+                        let to_list = ui
+                            .menu_item("返回项目列表")
+                            .icon(IconName::ArrowLeft)
+                            .clicked();
+                        let create = ui.menu_item("新建项目…").icon(IconName::Plus).clicked();
+                        let import_dir = ui
+                            .menu_item("导入项目…")
                             .icon(IconName::FolderOpen)
                             .clicked();
-                        if export || import {
-                            if export {
-                                self.export_project();
-                            } else {
-                                self.import_latest_project();
-                            }
+                        let export = ui
+                            .menu_item("导出项目副本")
+                            .icon(IconName::Upload)
+                            .clicked();
+                        if to_list {
+                            self.persist_active_project();
+                            self.page = Page::Projects;
+                        } else if create {
+                            self.persist_active_project();
+                            self.page = Page::Projects;
+                            self.open_project_form(ProjectFormMode::Create);
+                        } else if import_dir {
+                            self.open_project_form(ProjectFormMode::Import);
+                        } else if export {
+                            self.export_project();
                             if let Some(note) = &self.generated_notice {
                                 ui.toast(note);
                             }
@@ -4469,7 +5673,7 @@ impl Workbench {
             .find(|cmd| cmd.shortcut().is_some_and(|s| ui.shortcut_pressed(s)))
     }
 
-    fn begin_local_redraw(&mut self) {
+    fn begin_local_redraw(&mut self, mode: LocalRedrawMode) {
         let Some(node) = self.canvas_scene.primary().cloned() else {
             return;
         };
@@ -4483,16 +5687,74 @@ impl Workbench {
         self.local_redraw_overlay_rgba = vec![0; pixel_count * 4];
         self.local_redraw_mask_rgba = vec![255; pixel_count * 4];
         self.local_redraw_overlay = None;
+        self.local_redraw_mode = mode;
+        self.local_redraw_model = self
+            .selected_channel_config()
+            .map(|channel| self.resolved_api_model(&channel))
+            .filter(|model| !model.trim().is_empty())
+            .unwrap_or_else(|| self.model.clone());
         self.local_redraw_tool = LocalRedrawTool::Brush;
         self.local_redraw_color = LocalRedrawColor::Red;
-        self.local_redraw_brush_size = 65.0;
+        self.local_redraw_brush_size = 90.0;
         self.local_redraw_prompt.clear();
         self.local_redraw_drawing = false;
         self.local_redraw_last_point = None;
         self.local_redraw_undo.clear();
         self.local_redraw_redo.clear();
         self.show_local_redraw = true;
+        self.raise_windows.push(redraw_window_id());
         self.rebuild_local_redraw_overlay();
+    }
+
+    fn local_redraw_model_choices(&self) -> Vec<(String, String)> {
+        let mut models: Vec<String> = Vec::new();
+        let push_model = |models: &mut Vec<String>, model: String| {
+            let model = model.trim().to_string();
+            if !model.is_empty() && !models.contains(&model) {
+                models.push(model);
+            }
+        };
+        for channel in self
+            .store
+            .state
+            .channels
+            .iter()
+            .filter(|channel| channel.enabled)
+            .chain(self.store.state.channels.iter())
+        {
+            push_model(&mut models, self.resolved_api_model(channel));
+        }
+        push_model(&mut models, self.local_redraw_model.clone());
+        if models.is_empty() {
+            push_model(&mut models, self.model.clone());
+        }
+        models.into_iter().map(|m| (m.clone(), m)).collect()
+    }
+
+    fn local_redraw_target_channel(&self) -> Option<Channel> {
+        let current = self.selected_channel_config();
+        if let Some(channel) = &current
+            && self.resolved_api_model(channel) == self.local_redraw_model
+        {
+            return Some(channel.clone());
+        }
+        self.store
+            .state
+            .channels
+            .iter()
+            .filter(|channel| self.resolved_api_model(channel) == self.local_redraw_model)
+            .max_by_key(|channel| channel.enabled)
+            .cloned()
+            .or(current)
+    }
+
+    fn local_redraw_protocol_lacks_mask(&self) -> bool {
+        self.local_redraw_target_channel().is_some_and(|channel| {
+            channel
+                .protocol_name()
+                .to_ascii_lowercase()
+                .contains("gemini")
+        })
     }
 
     fn local_redraw_has_selection(&self) -> bool {
@@ -4572,22 +5834,21 @@ impl Workbench {
         let step = (self.local_redraw_brush_size * 0.25).max(1.0);
         let count = (distance / step).ceil().max(1.0) as usize;
         let radius = self.local_redraw_brush_size * 0.5;
-        let left = ((start.0.min(end.0) - radius).floor().max(0.0)) as u32;
-        let right = ((start.0.max(end.0) + radius).ceil().min(width as f32 - 1.0)) as u32;
-        let top = ((start.1.min(end.1) - radius).floor().max(0.0)) as u32;
-        let bottom = ((start.1.max(end.1) + radius)
-            .ceil()
-            .min(height as f32 - 1.0)) as u32;
+        let radius_sq = radius * radius;
         let [red, green, blue] = self.local_redraw_color.rgb();
         for sample in 0..=count {
             let t = sample as f32 / count as f32;
             let center_x = start.0 + (end.0 - start.0) * t;
             let center_y = start.1 + (end.1 - start.1) * t;
+            let left = (center_x - radius).floor().max(0.0) as u32;
+            let right = (center_x + radius).ceil().min(width as f32 - 1.0) as u32;
+            let top = (center_y - radius).floor().max(0.0) as u32;
+            let bottom = (center_y + radius).ceil().min(height as f32 - 1.0) as u32;
             for y in top..=bottom {
                 for x in left..=right {
                     let dx = x as f32 + 0.5 - center_x;
                     let dy = y as f32 + 0.5 - center_y;
-                    if dx * dx + dy * dy > radius * radius {
+                    if dx * dx + dy * dy > radius_sq {
                         continue;
                     }
                     let offset = ((y * width + x) * 4) as usize;
@@ -4627,6 +5888,7 @@ impl Workbench {
                     && let Some(bitmap) = self.canvas_bitmap(node)
                 {
                     self.preview_item = Some((bitmap.clone(), node.title.clone()));
+                    self.raise_windows.push(preview_window_id());
                 }
             }
             SaveOriginal => {
@@ -4651,10 +5913,13 @@ impl Workbench {
             }
             Ai(op) => {
                 if op == CanvasAi::LocalRedraw {
-                    self.begin_local_redraw();
+                    self.begin_local_redraw(LocalRedrawMode::Local);
+                } else if op == CanvasAi::Redraw {
+                    self.begin_local_redraw(LocalRedrawMode::Full);
                 } else {
                     self.canvas_ai = op;
-                    ui.open_dialog("canvas-ai");
+                    self.show_canvas_ai = true;
+                    self.raise_windows.push(canvas_ai_window_id());
                 }
             }
             Copy | Cut => {
@@ -4688,10 +5953,12 @@ impl Workbench {
                 }
                 self.commit_canvas_change(before);
             }
-            Delete | Move(_) | Fold => {
+            Delete => {
+                self.request_delete(DeleteTarget::CanvasSelection);
+            }
+            Move(_) | Fold => {
                 let before = self.canvas_scene.clone();
                 match action {
-                    Delete => self.canvas_scene.remove_selection(),
                     Move(dir) => self.canvas_scene.move_selection(dir),
                     Fold => self.canvas_scene.toggle_batches(),
                     _ => unreachable!(),
@@ -4758,11 +6025,9 @@ impl Workbench {
             let Some(bitmap) = load_bitmap_from_path(source) else {
                 continue;
             };
-            let dest = self
-                .store
-                .root
-                .join("assets")
-                .join(format!("canvas-{}.{extension}", Uuid::new_v4().simple()));
+            let assets_dir = self.current_assets_dir();
+            let _ = fs::create_dir_all(&assets_dir);
+            let dest = assets_dir.join(format!("canvas-{}.{extension}", Uuid::new_v4().simple()));
             if fs::copy(source, &dest).is_err() {
                 continue;
             }
@@ -4789,135 +6054,223 @@ impl Workbench {
         }
     }
 
-    fn draw_canvas_ai_dialog(&mut self, ui: &mut Ui<'_>) {
+    fn draw_canvas_ai_window(&mut self, ui: &mut Ui<'_>) {
+        if !self.show_canvas_ai {
+            ui.close_window();
+            return;
+        }
         let op = self.canvas_ai;
         let generate = op == CanvasAi::Generate;
-        let submit = ui.dialog("canvas-ai").title(op.label()).children(|ui| {
-            if !generate
-                && let Some(node) = self.canvas_scene.primary()
-                && let Some(bitmap) = self.canvas_bitmap(node)
-            {
-                ui.row().w_fill().items_center().gap(10).children(|ui| {
-                    let (w, h) = fit_image_size(bitmap, 56.0, 48.0);
-                    ui.image(bitmap).size(w, h);
-                    ui.text(&node.title).text_color(TEXT).line_clamp(1).w_fill();
+        ui.set_title(op.label());
+        if ui.key_pressed(Key::Escape) {
+            self.show_canvas_ai = false;
+            ui.close_window();
+            return;
+        }
+
+        let mut cancel = false;
+        let mut submit = false;
+        let can_submit =
+            !self.generation_busy && (!generate || !self.canvas_prompt.trim().is_empty());
+
+        let input_theme = dialog_input_theme(ui.theme());
+        let button_theme = dialog_button_theme(ui.theme());
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(20)
+            .gap(12)
+            .bg(SURFACE)
+            .children(|ui| {
+                if !generate
+                    && let Some(node) = self.canvas_scene.primary()
+                    && let Some(bitmap) = self.canvas_bitmap(node)
+                {
+                    ui.row().w_fill().items_center().gap(10).children(|ui| {
+                        let (w, h) = fit_image_size(bitmap, 56.0, 48.0);
+                        ui.image(bitmap).size(w, h);
+                        ui.text(&node.title).text_color(TEXT).line_clamp(1).w_fill();
+                    });
+                }
+                ui.text(format!(
+                    "{}  ·  {}  ·  {} 张",
+                    self.model,
+                    size_display_text(&self.size),
+                    self.quantity_count()
+                ))
+                .text_color(SUBTEXT)
+                .text_size(12);
+                ui.with_theme(input_theme, |ui| {
+                    ui.textarea(&mut self.canvas_prompt)
+                        .placeholder(if generate {
+                            "描述要生成的图片"
+                        } else {
+                            "描述想修改的内容"
+                        })
+                        .multiline(4)
+                        .autofocus()
+                        .w_fill();
                 });
-            }
-            ui.text(format!(
-                "{}  ·  {}  ·  {} 张",
-                self.model,
-                self.size,
-                self.quantity_count()
-            ))
-            .text_color(SUBTEXT)
-            .text_size(12);
-            let mut theme = page_input_theme(ui.theme());
-            theme.surface = PANEL;
-            ui.with_theme(theme, |ui| {
-                ui.textarea(&mut self.canvas_prompt)
-                    .placeholder(if generate {
-                        "描述要生成的图片"
-                    } else {
-                        "描述想修改的内容"
-                    })
-                    .multiline(4)
-                    .w_fill();
-            });
-            if !generate {
-                ui.row().gap(6).children(|ui| {
-                    for (label, text) in [
-                        ("月光氛围", "把海面改成月光氛围，保留灯塔与构图"),
-                        ("电影感", "改成电影感光影与色调，细节丰富"),
-                    ] {
-                        if ui.button(label).small().clicked() {
-                            self.canvas_prompt = text.into();
+                if !generate {
+                    ui.row().gap(6).children(|ui| {
+                        for (label, text) in [
+                            ("月光氛围", "把海面改成月光氛围，保留灯塔与构图"),
+                            ("电影感", "改成电影感光影与色调，细节丰富"),
+                        ] {
+                            if ui.with_theme(button_theme, |ui| {
+                                ui.button(label).outline().small().clicked()
+                            }) {
+                                self.canvas_prompt = text.into();
+                            }
                         }
+                    });
+                }
+                ui.spacer();
+                ui.row().w_fill().justify_end().gap(10).children(|ui| {
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("取消").outline().w(88).clicked()
+                    }) {
+                        cancel = true;
+                    }
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("开始生成")
+                            .icon(IconName::Sparkle)
+                            .primary()
+                            .w(124)
+                            .disabled(!can_submit)
+                            .clicked()
+                    }) {
+                        submit = true;
                     }
                 });
+            });
+
+        if cancel {
+            self.show_canvas_ai = false;
+            ui.close_window();
+            return;
+        }
+        if submit && can_submit {
+            let instruction = self.canvas_prompt.trim();
+            let reference = if generate {
+                None
+            } else {
+                self.selected_canvas_asset_path()
+            };
+            if !generate && reference.as_ref().is_none_or(|p| !p.is_file()) {
+                ui.toast("找不到原图，请重新导入").warning();
+                return;
             }
-            ui.row().w_fill().justify_end().gap(8).children(|ui| {
-                if ui.button("取消").ghost().clicked() {
-                    ui.close_dialog("canvas-ai");
+            self.prompt = match op {
+                CanvasAi::Generate => instruction.to_owned(),
+                CanvasAi::Expand => {
+                    format!("扩展画面，保持主体与风格，自然延展环境细节。{instruction}")
                 }
-                ui.button("开始生成")
-                    .icon(IconName::Sparkle)
-                    .primary()
-                    .disabled(
-                        self.generation_busy || (generate && self.canvas_prompt.trim().is_empty()),
-                    )
-                    .clicked()
-            })
-        });
-        if submit != Some(true) {
-            return;
-        }
-        ui.close_dialog("canvas-ai");
-        let instruction = self.canvas_prompt.trim();
-        let reference = if generate {
-            None
-        } else {
-            self.selected_canvas_asset_path()
-        };
-        if !generate && reference.as_ref().is_none_or(|p| !p.is_file()) {
-            ui.toast("找不到原图，请重新导入").warning();
-            return;
-        }
-        self.prompt = match op {
-            CanvasAi::Generate => instruction.to_owned(),
-            CanvasAi::Expand => {
-                format!("扩展画面，保持主体与风格，自然延展环境细节。{instruction}")
-            }
-            CanvasAi::Redraw => format!("在保持构图的前提下重绘图片。{instruction}"),
-            CanvasAi::LocalRedraw => format!("局部重绘选区：{instruction}"),
-            CanvasAi::Variation if instruction.is_empty() => "生成这张图片的一个创意变体".into(),
-            CanvasAi::Variation => instruction.to_owned(),
-        };
-        self.generation_mode = i32::from(!generate);
-        self.start_generation_with_reference(reference);
-        if let Some(note) = &self.generation_status {
-            ui.toast(note).key("canvas-generation");
+                CanvasAi::Redraw => format!("在保持构图的前提下重绘图片。{instruction}"),
+                CanvasAi::LocalRedraw => format!("局部重绘选区：{instruction}"),
+                CanvasAi::Variation if instruction.is_empty() => {
+                    "生成这张图片的一个创意变体".into()
+                }
+                CanvasAi::Variation => instruction.to_owned(),
+            };
+            self.generation_mode = i32::from(!generate);
+            self.start_generation_with_reference(reference);
+            self.show_canvas_ai = false;
+            ui.close_window();
         }
     }
 
-    fn draw_local_redraw_editor(&mut self, ui: &mut Ui<'_>) {
+    fn draw_local_redraw_window(&mut self, ui: &mut Ui<'_>) {
         if !self.show_local_redraw {
+            ui.close_window();
             return;
         }
         if ui.key_pressed(Key::Escape) {
             self.show_local_redraw = false;
             self.local_redraw_drawing = false;
+            ui.close_window();
             return;
         }
         let Some(bitmap) = self.local_redraw_bitmap.clone() else {
             self.show_local_redraw = false;
+            ui.close_window();
             return;
         };
+        let (bw, bh) = bitmap.size();
         let (win_w, win_h) = ui.window_size();
-        let panel_w = (win_w - 48.0).clamp(760.0, 1240.0);
-        let panel_h = (win_h - 60.0).clamp(520.0, 820.0);
-        let header_h = 62.0;
-        let footer_h = 64.0;
-        let controls_w = 330.0;
-        let image_area_w = (panel_w - controls_w).max(360.0);
-        let image_area_h = (panel_h - header_h - footer_h).max(300.0);
+        let is_local_title = self.local_redraw_mode == LocalRedrawMode::Local;
+        ui.set_title(if is_local_title {
+            "局部重绘"
+        } else {
+            "整图重绘"
+        });
+        let panel_w = win_w.max(880.0);
+        let panel_h = win_h.max(620.0);
+        let footer_h = 72.0;
+        let meta_h = 44.0;
+        let body_h = (panel_h - footer_h - 1.0).max(300.0);
+        let controls_w = (panel_w * 0.28).clamp(340.0, 380.0);
+        let left_w = (panel_w - controls_w - 1.0).max(360.0);
+        let stage_box_h = (body_h - meta_h).max(240.0);
+        let stage_w = (left_w - 40.0).max(200.0);
+        let stage_h = (stage_box_h - 18.0).max(200.0);
         let (image_w, image_h) = fit_image_size(
             &bitmap,
-            (image_area_w - 34.0).max(200.0),
-            (image_area_h - 34.0).max(200.0),
+            (stage_w - 56.0).max(120.0),
+            (stage_h - 56.0).max(120.0),
         );
         let image_rect = Rect::new(
-            (image_area_w - image_w) * 0.5,
-            (image_area_h - image_h) * 0.5,
+            (stage_w - image_w) * 0.5,
+            (stage_h - image_h) * 0.5,
             image_w,
             image_h,
         );
-        let overlay = self.local_redraw_overlay.clone();
+        let initial_local = self.local_redraw_mode == LocalRedrawMode::Local;
+        let overlay = if initial_local {
+            self.local_redraw_overlay.clone()
+        } else {
+            None
+        };
         let has_selection = self.local_redraw_has_selection();
+        let prompt_ready = !self.local_redraw_prompt.trim().is_empty();
+        let can_submit = !self.generation_busy && prompt_ready && (!initial_local || has_selection);
+        let lacks_mask = self.local_redraw_protocol_lacks_mask();
+        let mut model_choices = self.local_redraw_model_choices();
+        if !model_choices
+            .iter()
+            .any(|(value, _)| value == &self.local_redraw_model)
+            && !self.local_redraw_model.is_empty()
+        {
+            model_choices.push((
+                self.local_redraw_model.clone(),
+                self.local_redraw_model.clone(),
+            ));
+        }
         let node_title = self
             .canvas_scene
             .primary()
             .map(|node| node.title.clone())
-            .unwrap_or_else(|| "当前图片".into());
+            .unwrap_or_default();
+        let file_label = if Path::new(&node_title).extension().is_some() {
+            node_title
+        } else {
+            self.selected_canvas_asset_path()
+                .and_then(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                })
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| {
+                    if node_title.is_empty() {
+                        "当前图片.png".into()
+                    } else {
+                        format!("{node_title}.png")
+                    }
+                })
+        };
+        let pointer = ui.input().pointer;
+        let brush_radius_px =
+            self.local_redraw_brush_size * 0.5 * (image_rect.w / bw.max(1) as f32);
         let mut interaction = None;
         let mut close_requested = false;
         let mut confirm_requested = false;
@@ -4925,244 +6278,365 @@ impl Workbench {
         let mut redo_requested = false;
         let mut clear_requested = false;
 
-        let scrim = ui
-            .overlay(Place::Fill)
-            .bg(Color::hex(0x000000).alpha(0.72))
-            .children(|ui| ui.custom_area(112, Sizing::FILL, Sizing::FILL).response());
-        if scrim.clicked() {
-            close_requested = true;
-        }
-        ui.overlay(Place::Center)
-            .w(panel_w)
-            .h(panel_h)
-            .bg(SURFACE)
-            .border(1, BORDER)
-            .rounded(14)
-            .shadow_lg()
-            .overflow_hidden()
-            .children(|ui| {
-                ui.column().w_fill().h_fill().gap(0).children(|ui| {
-                    ui.row()
-                        .w_fill()
-                        .h(header_h)
-                        .px(24)
-                        .gap(12)
-                        .items_center()
-                        .bg(PANEL)
-                        .children(|ui| {
-                            if cfg!(target_os = "macos") {
-                                draw_window_controls(
-                                    ui,
-                                    &mut close_requested,
-                                    "关闭局部重绘（Esc）",
-                                );
-                            }
-                            ui.text("局部重绘")
-                                .font_semibold()
-                                .text_size(17)
-                                .text_color(TEXT);
-                            ui.text(format!(
-                                "  {node_title} · {} × {}",
-                                bitmap.size().0,
-                                bitmap.size().1
-                            ))
-                            .text_size(13)
-                            .text_color(SUBTEXT)
-                            .line_clamp(1)
-                            .w_fill();
-                            if !cfg!(target_os = "macos") {
-                                draw_window_controls(
-                                    ui,
-                                    &mut close_requested,
-                                    "关闭局部重绘（Esc）",
-                                );
-                            }
-                        });
-                    ui.row().w_fill().h(image_area_h).gap(0).children(|ui| {
-                        let (canvas_response, _) = ui
-                            .stack()
-                            .w(image_area_w)
-                            .h(image_area_h)
-                            .bg(Color::hex(0x111216))
-                            .children_with_response(|ui| {
-                                ui.image(&bitmap)
-                                    .absolute()
-                                    .left(image_rect.x)
-                                    .top(image_rect.y)
-                                    .size(image_rect.w, image_rect.h)
-                                    .alt("局部重绘原图");
-                                if let Some(overlay) = &overlay {
-                                    ui.image(overlay)
-                                        .absolute()
-                                        .left(image_rect.x)
-                                        .top(image_rect.y)
-                                        .size(image_rect.w, image_rect.h)
-                                        .alt("局部重绘选区");
-                                }
-                                ui.canvas(Sizing::FILL, Sizing::FILL)
-                                    .aria_label("局部重绘选区")
-                                    .paint(|p| {
-                                        let (w, h) = p.size();
-                                        p.rect(
-                                            Rect::new(0.0, 0.0, w, h),
-                                            Color::hex(0x000000).alpha(0.0),
-                                        );
-                                    })
+        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+            ui.row().w_fill().h_fill().gap(0).children(|ui| {
+                        ui.column()
+                            .w(left_w)
+                            .h_fill()
+                            .gap(0)
+                            .bg(SURFACE)
+                            .children(|ui| {
+                                ui.row()
+                                    .w_fill()
+                                    .h(meta_h)
+                                    .px(22)
+                                    .gap(12)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.text(&file_label)
+                                            .text_size(13)
+                                            .text_color(SUBTEXT)
+                                            .line_clamp(1)
+                                            .w_fill();
+                                        ui.text(format!("{bw} × {bh}"))
+                                            .text_size(13)
+                                            .text_color(SUBTEXT);
+                                    });
+                                ui.column()
+                                    .w_fill()
+                                    .h(stage_box_h)
+                                    .px(20)
+                                    .pb(18)
+                                    .children(|ui| {
+                                        ui.stack()
+                                            .w(stage_w)
+                                            .h(stage_h)
+                                            .rounded(10)
+                                            .bg(BG)
+                                            .overflow_hidden()
+                                            .children(|ui| {
+                                                ui.canvas(Sizing::FILL, Sizing::FILL)
+                                                    .pointer_events_none()
+                                                    .paint(|p| {
+                                                        let (w, h) = p.size();
+                                                        p.rect(Rect::new(0.0, 0.0, w, h), BG);
+                                                        p.opaque();
+                                                        let step = 20.0;
+                                                        let mut x = step * 0.5;
+                                                        while x < w {
+                                                            let mut y = step * 0.5;
+                                                            while y < h {
+                                                                p.rect(
+                                                                    Rect::new(
+                                                                        x - 0.75,
+                                                                        y - 0.75,
+                                                                        1.5,
+                                                                        1.5,
+                                                                    ),
+                                                                    Color::hex(0x282A35),
+                                                                );
+                                                                y += step;
+                                                            }
+                                                            x += step;
+                                                        }
+                                                    });
+                                                ui.image(&bitmap)
+                                                    .absolute()
+                                                    .left(image_rect.x)
+                                                    .top(image_rect.y)
+                                                    .size(image_rect.w, image_rect.h)
+                                                    .alt(&file_label);
+                                                if let Some(overlay) = &overlay {
+                                                    ui.image(overlay)
+                                                        .absolute()
+                                                        .left(image_rect.x)
+                                                        .top(image_rect.y)
+                                                        .size(image_rect.w, image_rect.h)
+                                                        .alt("局部重绘选区");
+                                                }
+                                                let response = ui
+                                                    .canvas(Sizing::FILL, Sizing::FILL)
+                                                    .aria_label("重绘涂抹区域")
+                                                    .paint(|p| {
+                                                        if initial_local
+                                                            && let Some((px, py)) = pointer
+                                                        {
+                                                            let rect = p.response().rect();
+                                                            let lx = px - rect.x;
+                                                            let ly = py - rect.y;
+                                                            if image_rect.contains(lx, ly) {
+                                                                let r = brush_radius_px.clamp(
+                                                                    1.5,
+                                                                    image_rect.w.min(image_rect.h)
+                                                                        * 0.5,
+                                                                );
+                                                                p.circle(
+                                                                    (lx, ly),
+                                                                    r,
+                                                                    1.8,
+                                                                    Color::hex(0x111216)
+                                                                        .alpha(0.78),
+                                                                );
+                                                                p.circle(
+                                                                    (lx, ly),
+                                                                    (r - 1.5).max(1.0),
+                                                                    1.0,
+                                                                    Color::hex(0xFFFFFF)
+                                                                        .alpha(0.88),
+                                                                );
+                                                            }
+                                                        }
+                                                    });
+                                                interaction = Some(response);
+                                            });
+                                    });
                             });
-                        interaction = Some(canvas_response);
+                        ui.column().w(1).h_fill().bg(SETTINGS_DIVIDER);
                         ui.column()
                             .w(controls_w)
-                            .h(image_area_h)
-                            .p(20)
-                            .gap(12)
-                            .bg(PANEL)
+                            .h_fill()
+                            .p(22)
+                            .gap(14)
+                            .bg(SURFACE)
                             .children(|ui| {
-                                ui.row().w_fill().gap(8).children(|ui| {
-                                    if ui
-                                        .button("画笔")
-                                        .icon(IconName::PenTool)
+                                if redraw_mode_tabs(ui, &mut self.local_redraw_mode) {
+                                    self.local_redraw_drawing = false;
+                                    self.local_redraw_last_point = None;
+                                }
+                                let is_local = self.local_redraw_mode == LocalRedrawMode::Local;
+                                if is_local {
+                                    ui.row()
                                         .w_fill()
-                                        .variant(
-                                            if self.local_redraw_tool == LocalRedrawTool::Brush {
-                                                cpui::ButtonVariant::Secondary
-                                            } else {
-                                                cpui::ButtonVariant::Ghost
-                                            },
-                                        )
-                                        .clicked()
-                                    {
-                                        self.local_redraw_tool = LocalRedrawTool::Brush;
-                                    }
-                                    if ui
-                                        .button("橡皮擦")
-                                        .icon(IconName::Eraser)
-                                        .w_fill()
-                                        .variant(
-                                            if self.local_redraw_tool == LocalRedrawTool::Eraser {
-                                                cpui::ButtonVariant::Secondary
-                                            } else {
-                                                cpui::ButtonVariant::Ghost
-                                            },
-                                        )
-                                        .clicked()
-                                    {
-                                        self.local_redraw_tool = LocalRedrawTool::Eraser;
-                                    }
-                                });
-                                ui.text("标记颜色").text_size(12).text_color(SUBTEXT);
-                                ui.row().w_fill().gap(8).children(|ui| {
-                                    if ui
-                                        .button("● 红色")
-                                        .w_fill()
-                                        .variant(
-                                            if self.local_redraw_color == LocalRedrawColor::Red {
-                                                cpui::ButtonVariant::Secondary
-                                            } else {
-                                                cpui::ButtonVariant::Ghost
-                                            },
-                                        )
-                                        .clicked()
-                                    {
-                                        self.local_redraw_color = LocalRedrawColor::Red;
-                                    }
-                                    if ui
-                                        .button("● 绿色")
-                                        .w_fill()
-                                        .variant(
-                                            if self.local_redraw_color == LocalRedrawColor::Green {
-                                                cpui::ButtonVariant::Secondary
-                                            } else {
-                                                cpui::ButtonVariant::Ghost
-                                            },
-                                        )
-                                        .clicked()
-                                    {
-                                        self.local_redraw_color = LocalRedrawColor::Green;
-                                    }
-                                });
-                                ui.row().w_fill().items_center().children(|ui| {
-                                    ui.text("笔刷大小").text_size(12).text_color(SUBTEXT);
-                                    ui.spacer();
-                                    ui.text(format!("{:.0} px", self.local_redraw_brush_size))
-                                        .text_size(12)
-                                        .text_color(TEXT);
-                                });
-                                ui.slider(&mut self.local_redraw_brush_size, 8.0..=180.0)
-                                    .step(1.0)
-                                    .w_fill();
-                                ui.row().w_fill().gap(8).children(|ui| {
-                                    if canvas_icon(
-                                        ui,
-                                        IconName::Undo,
-                                        "撤销笔画",
-                                        !self.local_redraw_undo.is_empty(),
-                                    )
-                                    .clicked()
-                                    {
-                                        undo_requested = true;
-                                    }
-                                    if canvas_icon(
-                                        ui,
-                                        IconName::Redo,
-                                        "重做笔画",
-                                        !self.local_redraw_redo.is_empty(),
-                                    )
-                                    .clicked()
-                                    {
-                                        redo_requested = true;
-                                    }
-                                    if canvas_icon(ui, IconName::Trash, "清除选区", has_selection)
-                                        .clicked()
-                                    {
-                                        clear_requested = true;
-                                    }
-                                });
-                                ui.column().w_fill().h(1).bg(BORDER);
-                                ui.text("重绘要求").text_size(12).text_color(SUBTEXT);
-                                ui.textarea(&mut self.local_redraw_prompt)
-                                    .placeholder("描述选中区域需要如何修改")
-                                    .multiline(5)
-                                    .w_fill();
-                                ui.text(if has_selection {
-                                    "已标记区域，可继续涂抹调整"
+                                        .h(38)
+                                        .gap(8)
+                                        .items_center()
+                                        .children(|ui| {
+                                            if redraw_tool_button(
+                                                ui,
+                                                IconName::Brush,
+                                                "画笔",
+                                                self.local_redraw_tool == LocalRedrawTool::Brush,
+                                            ) {
+                                                self.local_redraw_tool = LocalRedrawTool::Brush;
+                                            }
+                                            if redraw_tool_button(
+                                                ui,
+                                                IconName::Eraser,
+                                                "橡皮擦",
+                                                self.local_redraw_tool == LocalRedrawTool::Eraser,
+                                            ) {
+                                                self.local_redraw_tool = LocalRedrawTool::Eraser;
+                                            }
+                                            ui.row()
+                                                .ml(4)
+                                                .gap(6)
+                                                .items_center()
+                                                .children(|ui| {
+                                                    if redraw_color_swatch(
+                                                        ui,
+                                                        LocalRedrawColor::Red,
+                                                        self.local_redraw_color
+                                                            == LocalRedrawColor::Red,
+                                                    ) {
+                                                        self.local_redraw_color =
+                                                            LocalRedrawColor::Red;
+                                                    }
+                                                    if redraw_color_swatch(
+                                                        ui,
+                                                        LocalRedrawColor::Green,
+                                                        self.local_redraw_color
+                                                            == LocalRedrawColor::Green,
+                                                    ) {
+                                                        self.local_redraw_color =
+                                                            LocalRedrawColor::Green;
+                                                    }
+                                                });
+                                        });
+                                    ui.column().w_fill().gap(4).children(|ui| {
+                                        ui.row().w_fill().items_center().children(|ui| {
+                                            ui.text("笔刷大小").text_size(13).text_color(TEXT);
+                                            ui.spacer();
+                                            ui.text(format!(
+                                                "{:.0} px",
+                                                self.local_redraw_brush_size
+                                            ))
+                                            .text_size(12)
+                                            .text_color(SUBTEXT);
+                                        });
+                                        ui.slider(&mut self.local_redraw_brush_size, 8.0..=200.0)
+                                            .step(1.0)
+                                            .w_fill();
+                                    });
+                                    let mut action_theme = ui.theme();
+                                    action_theme.surface = PANEL;
+                                    action_theme.muted = MUTED;
+                                    action_theme.border_strong = BORDER;
+                                    action_theme.foreground = TEXT;
+                                    action_theme.radius = 8.0;
+                                    action_theme.control_height = 34.0;
+                                    action_theme.font_size = 13.0;
+                                    action_theme.spacing = 5.0;
+                                    ui.with_theme(action_theme, |ui| {
+                                        ui.row().w_fill().gap(8).children(|ui| {
+                                            if ui
+                                                .button("撤销")
+                                                .icon(IconName::Undo)
+                                                .outline()
+                                                .w_fill()
+                                                .tooltip("撤销上一步涂抹（⌘Z / Ctrl+Z）")
+                                                .disabled(self.local_redraw_undo.is_empty())
+                                                .clicked()
+                                            {
+                                                undo_requested = true;
+                                            }
+                                            if ui
+                                                .button("重做")
+                                                .icon(IconName::Redo)
+                                                .outline()
+                                                .w_fill()
+                                                .tooltip("重做笔画（⌘⇧Z / Ctrl+Y）")
+                                                .disabled(self.local_redraw_redo.is_empty())
+                                                .clicked()
+                                            {
+                                                redo_requested = true;
+                                            }
+                                            if ui
+                                                .button("清除")
+                                                .icon(IconName::Trash)
+                                                .outline()
+                                                .w_fill()
+                                                .tooltip("清除全部涂抹标记")
+                                                .disabled(!has_selection)
+                                                .clicked()
+                                            {
+                                                clear_requested = true;
+                                            }
+                                        });
+                                    });
                                 } else {
-                                    "请先绘制需要重绘的区域"
-                                })
-                                .text_size(12)
-                                .text_color(if has_selection { GREEN } else { SUBTEXT });
+                                    ui.column()
+                                        .w_fill()
+                                        .p(12)
+                                        .gap(4)
+                                        .rounded(8)
+                                        .bg(PANEL)
+                                        .border(1, BORDER)
+                                        .children(|ui| {
+                                            ui.text("整图重绘")
+                                                .text_size(13)
+                                                .font_semibold()
+                                                .text_color(TEXT);
+                                            ui.text("无需涂抹蒙版，在保持画面构图的基础上按修改要求重新生成整张图片。")
+                                                .text_size(12)
+                                                .text_color(SUBTEXT);
+                                        });
+                                }
+
+                                ui.column().w_fill().gap(8).children(|ui| {
+                                    ui.text("模型").text_size(13).text_color(TEXT);
+                                    let mut select_theme = page_input_theme(ui.theme());
+                                    select_theme.surface = PANEL;
+                                    select_theme.border = BORDER;
+                                    select_theme.control_height = 38.0;
+                                    select_theme.font_size = 13.0;
+                                    ui.with_theme(select_theme, |ui| {
+                                        ui.select(
+                                            &mut self.local_redraw_model,
+                                            &model_choices,
+                                        )
+                                        .w_fill();
+                                    });
+                                });
+
+                                ui.column().w_fill().gap(8).children(|ui| {
+                                    ui.text("修改要求").text_size(13).text_color(TEXT);
+                                    let mut input_theme = page_input_theme(ui.theme());
+                                    input_theme.surface = PANEL;
+                                    input_theme.border = BORDER;
+                                    input_theme.font_size = 13.0;
+                                    ui.with_theme(input_theme, |ui| {
+                                        ui.textarea(&mut self.local_redraw_prompt)
+                                            .placeholder(if is_local {
+                                                "例如，把涂抹区域的草莓换成蓝莓"
+                                            } else {
+                                                "例如，改成黄昏暖光氛围，保留主体与构图"
+                                            })
+                                            .multiline(5)
+                                            .w_fill();
+                                    });
+                                });
+
+                                ui.column().w_fill().gap(6).children(|ui| {
+                                    ui.text(if is_local {
+                                        "涂抹要修改的区域，再输入提示词。标记颜色仅用于预览。请选择支持蒙版编辑的模型。"
+                                    } else {
+                                        "直接基于原图生成，不使用蒙版。描述想要的风格、光影或细节变化即可。"
+                                    })
+                                    .text_size(12)
+                                    .text_color(SUBTEXT);
+                                    if is_local && lacks_mask {
+                                        ui.text("当前模型为 Gemini 接口，不支持蒙版编辑，请切换 OpenAI 兼容模型。")
+                                            .text_size(12)
+                                            .text_color(WARNING_COLOR);
+                                    }
+                                    if self.generation_busy {
+                                        ui.text("正在生成中，请稍候…")
+                                            .text_size(12)
+                                            .text_color(ACCENT);
+                                    }
+                                });
                             });
                     });
+                    ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
                     ui.row()
                         .w_fill()
                         .h(footer_h)
-                        .px(20)
+                        .px(24)
                         .items_center()
-                        .bg(Color::hex(0x1A1B20))
+                        .bg(SURFACE)
                         .children(|ui| {
-                            ui.text("画笔标记的区域会发送为透明蒙版，仅重绘该区域")
-                                .text_size(12)
-                                .text_color(SUBTEXT)
-                                .w_fill();
-                            if ui.button("取消").ghost().clicked() {
-                                close_requested = true;
-                            }
-                            if ui
-                                .button("确认并生成")
-                                .icon(IconName::Check)
-                                .primary()
-                                .disabled(!has_selection || self.generation_busy)
-                                .clicked()
-                            {
-                                confirm_requested = true;
-                            }
+                            ui.spacer();
+                            ui.row().gap(12).items_center().children(|ui| {
+                                let mut button_theme = ui.theme();
+                                button_theme.control_height = 38.0;
+                                button_theme.radius = 8.0;
+                                button_theme.font_size = 13.0;
+                                button_theme.surface = PANEL;
+                                button_theme.muted = MUTED;
+                                button_theme.border_strong = BORDER;
+                                button_theme.foreground = TEXT;
+                                if ui.with_theme(button_theme, |ui| {
+                                    ui.button("取消").outline().w(88).clicked()
+                                }) {
+                                    close_requested = true;
+                                }
+                                if ui.with_theme(button_theme, |ui| {
+                                    ui.button("确认并生成")
+                                        .icon(IconName::Sparkle)
+                                        .primary()
+                                        .w(152)
+                                        .disabled(!can_submit)
+                                        .clicked()
+                                }) {
+                                    confirm_requested = true;
+                                }
+                            });
                         });
-                });
-            });
+        });
 
         if close_requested {
             self.show_local_redraw = false;
             self.local_redraw_drawing = false;
+            ui.close_window();
             return;
+        }
+        if self.local_redraw_mode == LocalRedrawMode::Local {
+            if ui.key_pressed(Key::Undo) {
+                undo_requested = true;
+            }
+            if ui.key_pressed(Key::Redo) {
+                redo_requested = true;
+            }
         }
         if undo_requested {
             self.undo_local_redraw();
@@ -5173,7 +6647,9 @@ impl Workbench {
         if clear_requested {
             self.clear_local_redraw();
         }
-        if let Some(response) = interaction {
+        if self.local_redraw_mode == LocalRedrawMode::Local
+            && let Some(response) = interaction
+        {
             self.local_redraw_pointer(ui, response, image_rect);
         }
         if confirm_requested {
@@ -5188,25 +6664,28 @@ impl Workbench {
         image_rect: Rect,
     ) {
         let input = ui.input();
-        let pointer = input.pointer;
-        let inside = pointer.is_some_and(|(x, y)| {
-            image_rect.contains(x - response.rect().x, y - response.rect().y)
-        });
+        let to_local = |(x, y): (f32, f32)| (x - response.rect().x, y - response.rect().y);
+        let inside = input
+            .pointer
+            .map(to_local)
+            .is_some_and(|(x, y)| image_rect.contains(x, y));
         if input.pressed && response.hovered() && inside {
             self.save_local_redraw_snapshot();
             self.local_redraw_drawing = true;
-            self.local_redraw_last_point =
-                pointer.map(|(x, y)| (x - response.rect().x, y - response.rect().y));
+            self.local_redraw_last_point = input.pointer.map(to_local);
             if let Some(point) = self.local_redraw_last_point {
                 self.apply_local_redraw_line(point, point, image_rect);
             }
         } else if self.local_redraw_drawing
             && input.down
-            && inside
-            && let Some((x, y)) =
-                pointer.map(|(x, y)| (x - response.rect().x, y - response.rect().y))
+            && let Some(raw) = input.pointer.map(to_local)
         {
-            let point = (x, y);
+            let point = (
+                raw.0
+                    .clamp(image_rect.x, (image_rect.right() - 0.01).max(image_rect.x)),
+                raw.1
+                    .clamp(image_rect.y, (image_rect.bottom() - 0.01).max(image_rect.y)),
+            );
             let from = self.local_redraw_last_point.unwrap_or(point);
             self.apply_local_redraw_line(from, point, image_rect);
             self.local_redraw_last_point = Some(point);
@@ -5215,12 +6694,13 @@ impl Workbench {
             self.local_redraw_drawing = false;
             self.local_redraw_last_point = None;
         }
-        if response.hovered() || self.local_redraw_drawing {
+        if (response.hovered() && inside) || self.local_redraw_drawing {
             ui.set_cursor(cpui::CursorIcon::Crosshair);
         }
     }
 
     fn submit_local_redraw(&mut self, ui: &mut Ui<'_>) {
+        let is_local = self.local_redraw_mode == LocalRedrawMode::Local;
         let Some(reference) = self.selected_canvas_asset_path() else {
             ui.toast("找不到当前图片").warning();
             return;
@@ -5229,20 +6709,35 @@ impl Workbench {
             ui.toast("无法读取当前图片，请重新导入").warning();
             return;
         }
-        let Some(mask) = self.local_redraw_mask_png() else {
-            ui.toast("无法生成局部蒙版").warning();
-            return;
-        };
         let instruction = self.local_redraw_prompt.trim();
         if instruction.is_empty() {
-            ui.toast("请描述局部区域需要如何修改").warning();
+            ui.toast(if is_local {
+                "请描述局部区域需要如何修改"
+            } else {
+                "请描述整图需要如何修改"
+            })
+            .warning();
             return;
         }
-        let Some(channel) = self.selected_channel_config() else {
+        let mask = if is_local {
+            if !self.local_redraw_has_selection() {
+                ui.toast("请先涂抹需要重绘的区域").warning();
+                return;
+            }
+            let Some(mask) = self.local_redraw_mask_png() else {
+                ui.toast("无法生成局部蒙版").warning();
+                return;
+            };
+            Some(mask)
+        } else {
+            None
+        };
+        let Some(channel) = self.local_redraw_target_channel() else {
             ui.toast("请先在设置 › 接口中添加并选择接口").warning();
             return;
         };
-        if CredentialStore::get(&channel.id).is_some()
+        if is_local
+            && CredentialStore::get(&channel.id).is_some()
             && channel
                 .protocol_name()
                 .to_ascii_lowercase()
@@ -5252,10 +6747,18 @@ impl Workbench {
                 .warning();
             return;
         }
-        self.prompt = format!("局部重绘选区：{instruction}");
+        self.prompt = if is_local {
+            format!("局部重绘选区：{instruction}")
+        } else {
+            format!("在保持构图的前提下重绘图片。{instruction}")
+        };
         self.generation_mode = 1;
         self.show_local_redraw = false;
-        self.start_generation_with_reference_and_mask(Some(reference), Some(mask));
+        self.local_redraw_drawing = false;
+        ui.close_window();
+        let model = self.local_redraw_model.trim().to_string();
+        let model_override = (!model.is_empty()).then_some(model);
+        self.start_generation_with_options(Some(reference), mask, Some(channel), model_override);
         if let Some(note) = &self.generation_status {
             ui.toast(note).key("canvas-local-redraw");
         }
@@ -5463,16 +6966,22 @@ impl Workbench {
             .db
             .load_history(&self.history_query, &self.history_filter);
         let counts = self.db.history_filter_counts();
-        let fallback_images: Vec<Bitmap> =
-            self.images().iter().map(|image| (*image).clone()).collect();
         let mut previews = Vec::with_capacity(records.len());
-        for (index, record) in records.iter().enumerate() {
-            let fallback = &fallback_images[index % fallback_images.len()];
-            previews.push(self.cached_history_preview(record.asset_path.as_deref(), fallback));
+        for record in &records {
+            let preview = record
+                .asset_path
+                .as_deref()
+                .and_then(|path| self.project_cover_bitmap(path));
+            previews.push(preview);
         }
 
-        let btn_theme = page_button_theme(ui.theme());
-        let control_theme = page_input_theme(ui.theme());
+        let mut btn_theme = page_button_theme(ui.theme());
+        btn_theme.control_height_sm = 28.0;
+        btn_theme.radius = 6.0;
+        let mut control_theme = page_input_theme(ui.theme());
+        control_theme.control_height = 38.0;
+        control_theme.surface = SURFACE;
+        control_theme.border = BORDER;
         let mut filter_active = btn_theme;
         filter_active.secondary = ACCENT_DARK;
         filter_active.secondary_foreground = ACCENT;
@@ -5492,21 +7001,23 @@ impl Workbench {
         ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
             ui.row()
                 .w_fill()
-                .h(92)
+                .h(88)
                 .px(28)
                 .items_center()
                 .children(|ui| {
-                    ui.column().w_fill().gap(5).children(|ui| {
+                    ui.column().w_fill().gap(6).children(|ui| {
                         ui.text("生成记录")
                             .font_semibold()
                             .text_size(24)
+                            .line_height(30)
                             .text_color(TEXT);
                         ui.text(format!(
-                            "本地保存 · 共 {} 个批次 · 当前显示 {} 个 · 可离线查看",
+                            "共 {} 个批次 · 当前显示 {} 个 · 本地离线保存",
                             counts[0],
                             records.len()
                         ))
                         .text_size(13)
+                        .line_height(18)
                         .text_color(SUBTEXT)
                         .line_clamp(1)
                         .w_fill();
@@ -5515,42 +7026,53 @@ impl Workbench {
                         ui.text_input(&mut self.history_query)
                             .placeholder("搜索提示词、模型或接口…")
                             .icon(IconName::Search)
-                            .w(300);
+                            .w(320);
                     });
                 });
             ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
 
             ui.row()
                 .w_fill()
-                .h(56)
+                .h(58)
                 .px(28)
                 .items_center()
-                .gap(8)
                 .children(|ui| {
-                    for (idx, label) in ["全部", "已完成", "进行中", "收藏"].iter().enumerate()
-                    {
-                        let active = self.history_filter == *label;
-                        let text = format!("{label} {}", counts[idx]);
-                        let clicked = if active {
-                            ui.with_theme(filter_active, |ui| {
-                                ui.button(text)
-                                    .variant(cpui::ButtonVariant::Secondary)
-                                    .small()
-                                    .clicked()
-                            })
-                        } else {
-                            ui.with_theme(filter_idle, |ui| {
-                                ui.button(text).ghost().small().clicked()
-                            })
-                        };
-                        if clicked {
-                            selected_filter = (*label).to_string();
-                        }
-                    }
+                    ui.row()
+                        .h(36)
+                        .p(3)
+                        .gap(2)
+                        .rounded(9)
+                        .bg(SURFACE)
+                        .border(1, BORDER)
+                        .items_center()
+                        .children(|ui| {
+                            for (idx, label) in
+                                ["全部", "已完成", "进行中", "收藏"].iter().enumerate()
+                            {
+                                let active = self.history_filter == *label;
+                                let text = format!("{label} {}", counts[idx]);
+                                let clicked = if active {
+                                    ui.with_theme(filter_active, |ui| {
+                                        ui.button(text)
+                                            .variant(cpui::ButtonVariant::Secondary)
+                                            .small()
+                                            .w(88)
+                                            .clicked()
+                                    })
+                                } else {
+                                    ui.with_theme(filter_idle, |ui| {
+                                        ui.button(text).ghost().small().w(88).clicked()
+                                    })
+                                };
+                                if clicked {
+                                    selected_filter = (*label).to_string();
+                                }
+                            }
+                        });
                     ui.spacer();
-                    ui.text("点击封面查看原图 · 数据保存在本地 SQLite")
+                    ui.text("点击封面查看原图 · 数据保存在本地")
                         .text_size(12)
-                        .text_color(SUBTEXT);
+                        .text_color(SUBTEXT.alpha(0.85));
                 });
 
             ui.column().w_fill().h_fill().px(28).pb(24).children(|ui| {
@@ -5617,25 +7139,28 @@ impl Workbench {
                     };
                     let col_w =
                         (win_w - 56.0 - (cols.saturating_sub(1)) as f32 * 16.0) / cols as f32;
-                    let img_box_w = (col_w - 24.0).max(140.0);
-                    let img_h = 172.0;
+                    let img_box_w = (col_w - 20.0).max(140.0);
+                    let img_h = 176.0;
+                    let card_h = 336.0;
 
-                    ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.scroll().w_fill().h_fill().pt(4).children(|ui| {
                         ui.grid_cols(cols as u32).w_fill().gap(16).children(|ui| {
                             for (index, record) in records.iter().enumerate() {
-                                let image = &previews[index];
-                                let (dw, dh) = fit_image_size(image, img_box_w, img_h);
-                                let (status_text, status_color) = match record.status.as_str() {
-                                    "succeeded" => ("● 已完成", GREEN),
-                                    "pending" | "processing" => ("● 进行中", ACCENT),
-                                    _ => ("● 已记录", SUBTEXT),
+                                let image = previews[index].as_ref();
+                                let (status_label, status_color) = match record.status.as_str() {
+                                    "succeeded" => ("已完成", GREEN),
+                                    "pending" | "processing" => ("进行中", ACCENT),
+                                    _ => ("已记录", SUBTEXT),
                                 };
                                 ui.column()
                                     .w_fill()
+                                    .h(card_h)
                                     .gap(0)
                                     .rounded(12)
                                     .bg(SURFACE)
                                     .border(1, BORDER)
+                                    .hover(|s| s.border(1, ACCENT.alpha(0.4)))
+                                    .overflow_hidden()
                                     .children(|ui| {
                                         let (_, cover_resp) = ui
                                             .column()
@@ -5647,85 +7172,185 @@ impl Workbench {
                                             .bg(Color::hex(0x0E0F12))
                                             .items_center()
                                             .justify_center()
+                                            .overflow_hidden()
                                             .children_with_response(|ui| {
-                                                ui.image(image).size(dw, dh).alt("批次封面");
+                                                if let Some(image) = image {
+                                                    let (dw, dh) =
+                                                        fit_image_size(image, img_box_w, img_h);
+                                                    ui.image(image).size(dw, dh).alt("批次封面");
+                                                } else {
+                                                    ui.icon(IconName::Image)
+                                                        .size(32)
+                                                        .text_color(SUBTEXT);
+                                                }
                                             });
-                                        if cover_resp.clicked() {
-                                            preview_index = Some(index);
+                                        if image.is_some() {
+                                            if cover_resp.hovered() {
+                                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                                            }
+                                            if cover_resp.clicked() {
+                                                preview_index = Some(index);
+                                            }
                                         }
 
-                                        ui.column().w_fill().p(12).gap(8).children(|ui| {
-                                            ui.text(&record.prompt)
-                                                .font_semibold()
-                                                .text_size(14)
-                                                .text_color(TEXT)
-                                                .line_clamp(2)
-                                                .w_fill();
-                                            ui.text(format!(
-                                                "{} · {} · {} 张",
-                                                record.provider, record.model, record.quantity
-                                            ))
-                                            .text_size(12)
-                                            .text_color(SUBTEXT)
-                                            .line_clamp(1)
-                                            .w_fill();
-                                            ui.row().w_fill().items_center().gap(8).children(
-                                                |ui| {
-                                                    ui.column().w_fill().gap(3).children(|ui| {
-                                                        ui.text(status_text)
+                                        ui.column()
+                                            .w_fill()
+                                            .h(card_h - img_h - 10.0)
+                                            .px(14)
+                                            .pt(12)
+                                            .pb(12)
+                                            .gap(0)
+                                            .children(|ui| {
+                                                ui.column()
+                                                    .w_fill()
+                                                    .h(40)
+                                                    .overflow_hidden()
+                                                    .children(|ui| {
+                                                        ui.text(&record.prompt)
+                                                            .font_semibold()
+                                                            .text_size(14)
+                                                            .line_height(20)
+                                                            .text_color(TEXT)
+                                                            .line_clamp(2)
+                                                            .w_fill();
+                                                    });
+                                                ui.row()
+                                                    .w_fill()
+                                                    .h(18)
+                                                    .mt(8)
+                                                    .items_center()
+                                                    .gap(8)
+                                                    .children(|ui| {
+                                                        ui.column()
+                                                            .w_fill()
+                                                            .h(18)
+                                                            .overflow_hidden()
+                                                            .children(|ui| {
+                                                                ui.text(format!(
+                                                                    "{} · {}",
+                                                                    record.provider, record.model
+                                                                ))
+                                                                .text_size(12)
+                                                                .line_height(18)
+                                                                .text_color(SUBTEXT)
+                                                                .line_clamp(1)
+                                                                .w_fill();
+                                                            });
+                                                        ui.text(format!("{} 张", record.quantity))
                                                             .text_size(12)
-                                                            .text_color(status_color);
-                                                        ui.text(format_history_time(
-                                                            &record.created_at,
-                                                        ))
-                                                        .text_size(12)
-                                                        .text_color(SUBTEXT);
+                                                            .line_height(18)
+                                                            .text_color(SUBTEXT);
                                                     });
-                                                    ui.row().items_center().gap(4).children(|ui| {
-                                                        let mut fav_theme = btn_theme;
-                                                        fav_theme.foreground = if record.favorite {
-                                                            WARNING_COLOR
-                                                        } else {
-                                                            SUBTEXT
-                                                        };
-                                                        if ui.with_theme(fav_theme, |ui| {
-                                                            ui.button("收藏")
-                                                                .icon(IconName::Star)
-                                                                .icon_only()
-                                                                .ghost()
-                                                                .small()
-                                                                .tooltip(if record.favorite {
-                                                                    "取消收藏"
-                                                                } else {
-                                                                    "加入收藏"
-                                                                })
-                                                                .clicked()
-                                                        }) {
-                                                            favorite_index = Some(index);
-                                                        }
-                                                        if ui.with_theme(btn_theme, |ui| {
-                                                            ui.button("放入画布")
-                                                                .icon(IconName::PanelRight)
-                                                                .icon_only()
-                                                                .ghost()
-                                                                .small()
-                                                                .tooltip("将该批次放入画布")
-                                                                .clicked()
-                                                        }) {
-                                                            canvas_batch_index = Some(index);
-                                                        }
-                                                        if ui.with_theme(btn_theme, |ui| {
-                                                            ui.button("复用")
-                                                                .primary()
-                                                                .small()
-                                                                .clicked()
-                                                        }) {
-                                                            reuse_index = Some(index);
-                                                        }
+                                                ui.spacer();
+                                                ui.column()
+                                                    .w_fill()
+                                                    .h(41)
+                                                    .gap(0)
+                                                    .children(|ui| {
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .h(1)
+                                                            .bg(BORDER.alpha(0.6));
+                                                        ui.row()
+                                                            .w_fill()
+                                                            .h(30)
+                                                            .mt(10)
+                                                            .items_center()
+                                                            .gap(8)
+                                                            .children(|ui| {
+                                                                ui.row()
+                                                                    .gap(5)
+                                                                    .items_center()
+                                                                    .children(|ui| {
+                                                                        ui.column()
+                                                                            .size(6, 6)
+                                                                            .rounded(3)
+                                                                            .bg(status_color);
+                                                                        ui.text(status_label)
+                                                                            .text_size(12)
+                                                                            .line_height(16)
+                                                                            .text_color(
+                                                                                status_color,
+                                                                            );
+                                                                        ui.text(format!(
+                                                                            "· {}",
+                                                                            format_history_time(
+                                                                                &record.created_at
+                                                                            )
+                                                                        ))
+                                                                        .text_size(12)
+                                                                        .line_height(16)
+                                                                        .text_color(SUBTEXT);
+                                                                    });
+                                                                ui.spacer();
+                                                                ui.row()
+                                                                    .items_center()
+                                                                    .gap(4)
+                                                                    .children(|ui| {
+                                                                        let mut fav_theme =
+                                                                            btn_theme;
+                                                                        fav_theme.foreground =
+                                                                            if record.favorite {
+                                                                                WARNING_COLOR
+                                                                            } else {
+                                                                                SUBTEXT
+                                                                            };
+                                                                        if ui.with_theme(
+                                                                            fav_theme,
+                                                                            |ui| {
+                                                                                ui.button("收藏")
+                                                                                    .icon(
+                                                                                        IconName::Star,
+                                                                                    )
+                                                                                    .icon_only()
+                                                                                    .ghost()
+                                                                                    .small()
+                                                                                    .tooltip(
+                                                                                        if record
+                                                                                            .favorite
+                                                                                        {
+                                                                                            "取消收藏"
+                                                                                        } else {
+                                                                                            "加入收藏"
+                                                                                        },
+                                                                                    )
+                                                                                    .clicked()
+                                                                            },
+                                                                        ) {
+                                                                            favorite_index =
+                                                                                Some(index);
+                                                                        }
+                                                                        if ui.with_theme(
+                                                                            btn_theme,
+                                                                            |ui| {
+                                                                                ui.button("放入画布")
+                                                                                    .icon(IconName::PanelRight)
+                                                                                    .icon_only()
+                                                                                    .ghost()
+                                                                                    .small()
+                                                                                    .tooltip("将该批次放入画布")
+                                                                                    .clicked()
+                                                                            },
+                                                                        ) {
+                                                                            canvas_batch_index =
+                                                                                Some(index);
+                                                                        }
+                                                                        if ui.with_theme(
+                                                                            btn_theme,
+                                                                            |ui| {
+                                                                                ui.button("复用")
+                                                                                    .primary()
+                                                                                    .small()
+                                                                                    .clicked()
+                                                                            },
+                                                                        ) {
+                                                                            reuse_index =
+                                                                                Some(index);
+                                                                        }
+                                                                    });
+                                                            });
                                                     });
-                                                },
-                                            );
-                                        });
+                                            });
                                     });
                             }
                         });
@@ -5750,9 +7375,10 @@ impl Workbench {
             self.db.set_history_favorite(&record.id, !record.favorite);
         }
         if let Some(index) = preview_index
-            && let (Some(record), Some(image)) = (records.get(index), previews.get(index))
+            && let (Some(record), Some(Some(image))) = (records.get(index), previews.get(index))
         {
             self.preview_item = Some((image.clone(), short_label(&record.prompt, 48)));
+            self.raise_windows.push(preview_window_id());
         }
         if let Some(index) = canvas_batch_index
             && let Some(record) = records.get(index)
@@ -5786,142 +7412,826 @@ impl Workbench {
     }
 
     fn begin_template_editor(&mut self, index: Option<usize>) {
+        self.begin_template_editor_from(index, cpui::Window::MAIN);
+    }
+
+    /// 从指定父窗口打开模板编辑器：父窗口保持打开并显示在下层，本窗口错层叠放在其父窗口上方。
+    fn begin_template_editor_from(&mut self, index: Option<usize>, parent: cpui::Window) {
+        let was_open = self.show_prompt_editor;
         self.editing_template = index;
-        if let Some(index) = index {
-            if let Some(template) = self.store.state.templates.get(index) {
-                self.template_name = template.name.clone();
-                self.template_prompt = template.prompt.clone();
-                self.template_category = template.category.clone();
-                self.template_model = template.model.clone();
-                self.template_size = template.size.clone();
-                self.template_favorite = template.favorite;
-            }
+        if let Some(template) = index.and_then(|i| self.store.state.templates.get(i)) {
+            self.template_name = template.name.clone();
+            self.template_prompt = template.prompt.clone();
+            self.template_category = template.category.clone();
         } else {
+            self.editing_template = None;
             self.template_name.clear();
             self.template_prompt.clear();
-            self.template_category = "场景改图".into();
-            self.template_model = "GPT Image".into();
-            self.template_size = "1536 × 1024".into();
-            self.template_favorite = false;
+            let preferred_category = if parent == template_picker_window_id() {
+                &self.picker_category
+            } else {
+                &self.prompt_category
+            };
+            self.template_category = self
+                .store
+                .state
+                .prompt_categories
+                .iter()
+                .find(|category| **category == *preferred_category)
+                .or_else(|| self.store.state.prompt_categories.first())
+                .cloned()
+                .unwrap_or_else(|| "未分类".into());
+        }
+        if !was_open {
+            self.template_editor_parent = parent;
         }
         self.show_prompt_editor = true;
+        self.raise_windows.push(template_editor_window_id());
     }
 
     fn use_template(&mut self, index: usize) {
-        if let Some(template) = self.store.state.templates.get(index).cloned() {
-            self.active_template = index;
-            self.prompt = template.prompt;
-            self.model = template.model;
-            self.size = template.size;
+        if let Some(template) = self.store.state.templates.get(index) {
+            self.prompt = template.prompt.clone();
             self.save();
             self.page = Page::Studio;
         }
     }
 
-    fn template_variables(prompt: &str) -> Vec<String> {
-        let mut variables = Vec::new();
-        let mut remainder = prompt;
-        while let Some(start) = remainder.find('{') {
-            let after_start = &remainder[start + 1..];
-            let Some(end) = after_start.find('}') else {
-                break;
-            };
-            let variable = after_start[..end].trim();
-            if !variable.is_empty() && !variables.iter().any(|item| item == variable) {
-                variables.push(variable.to_string());
-            }
-            remainder = &after_start[end + 1..];
-        }
-        variables
+    fn open_category_form(&mut self, edit: Option<&str>) {
+        self.open_category_form_from(edit, cpui::Window::MAIN);
     }
 
-    fn save_template_editor(&mut self) {
-        if self.template_name.trim().is_empty() || self.template_prompt.trim().is_empty() {
+    fn open_category_form_from(&mut self, edit: Option<&str>, parent: cpui::Window) {
+        if !self.category_form_open {
+            self.category_form_parent = parent;
+        }
+        self.category_form_open = true;
+        self.category_error = None;
+        match edit {
+            Some(old_name) => {
+                self.category_edit_target = Some(old_name.to_string());
+                self.category_input = old_name.to_string();
+            }
+            None => {
+                self.category_edit_target = None;
+                self.category_input.clear();
+            }
+        }
+        self.raise_windows.push(category_form_window_id());
+    }
+
+    fn submit_category_form(&mut self) {
+        let name = self.category_input.trim().to_string();
+        let result = match self.category_edit_target.clone() {
+            Some(old_name) if old_name == name => Ok(()),
+            Some(old_name) => self.rename_prompt_category(&old_name, &name),
+            None => self.add_prompt_category(&name),
+        };
+        match result {
+            Ok(()) => {
+                let from_editor = self.category_form_parent == template_editor_window_id();
+                self.category_form_open = false;
+                self.category_edit_target = None;
+                self.category_input.clear();
+                self.category_error = None;
+                self.category_form_parent = cpui::Window::MAIN;
+                if from_editor {
+                    // 从模板编辑器内新增/重命名分类后，编辑器分类下拉自动选中该分类。
+                    self.template_category = name;
+                }
+            }
+            Err(message) => {
+                self.category_error = Some(message);
+            }
+        }
+    }
+
+    fn add_prompt_category(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("请输入分类名称".into());
+        }
+        if name == ALL_TEMPLATES_CATEGORY {
+            return Err("「全部模板」为系统保留名称".into());
+        }
+        if self.store.state.prompt_categories.iter().any(|c| c == name) {
+            return Err("该分类已存在".into());
+        }
+        self.store.state.prompt_categories.push(name.to_string());
+        if self.category_form_parent == cpui::Window::MAIN {
+            self.prompt_category = name.to_string();
+        }
+        self.store.persist();
+        Ok(())
+    }
+
+    fn rename_prompt_category(&mut self, old_name: &str, new_name: &str) -> Result<(), String> {
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("请输入分类名称".into());
+        }
+        if new_name == ALL_TEMPLATES_CATEGORY {
+            return Err("「全部模板」为系统保留名称".into());
+        }
+        if old_name != new_name
+            && self
+                .store
+                .state
+                .prompt_categories
+                .iter()
+                .any(|c| c == new_name)
+        {
+            return Err("该分类已存在".into());
+        }
+        let mut found = false;
+        for category in &mut self.store.state.prompt_categories {
+            if category == old_name {
+                *category = new_name.to_string();
+                found = true;
+            }
+        }
+        if !found {
+            return Err("分类不存在".into());
+        }
+        for template in &mut self.store.state.templates {
+            if template.category == old_name {
+                template.category = new_name.to_string();
+            }
+        }
+        if self.prompt_category == old_name {
+            self.prompt_category = new_name.to_string();
+        }
+        if self.picker_category == old_name {
+            self.picker_category = new_name.to_string();
+        }
+        if self.template_category == old_name {
+            self.template_category = new_name.to_string();
+        }
+        self.store.persist();
+        Ok(())
+    }
+
+    fn delete_prompt_category(&mut self, name: &str) {
+        self.store.state.prompt_categories.retain(|c| c != name);
+        if self.store.state.prompt_categories.is_empty() && !self.store.state.templates.is_empty() {
+            self.store.state.prompt_categories.push("未分类".into());
+        }
+        let fallback = self
+            .store
+            .state
+            .prompt_categories
+            .first()
+            .cloned()
+            .unwrap_or_default();
+        for template in &mut self.store.state.templates {
+            if template.category == name {
+                template.category = fallback.clone();
+            }
+        }
+        if self.prompt_category == name {
+            self.prompt_category = ALL_TEMPLATES_CATEGORY.into();
+        }
+        if self.picker_category == name {
+            self.picker_category = ALL_TEMPLATES_CATEGORY.into();
+        }
+        if self.template_category == name {
+            self.template_category = fallback;
+        }
+        self.store.persist();
+    }
+
+    fn request_delete(&mut self, target: DeleteTarget) {
+        if target == DeleteTarget::CanvasSelection && self.canvas_scene.selected_ids.is_empty() {
             return;
         }
-        let template = PromptTemplate {
-            id: self
-                .editing_template
-                .and_then(|index| {
-                    self.store
-                        .state
-                        .templates
-                        .get(index)
-                        .map(|item| item.id.clone())
-                })
-                .unwrap_or_else(|| Uuid::new_v4().to_string()),
-            name: self.template_name.trim().into(),
-            prompt: self.template_prompt.trim().into(),
-            category: self.template_category.clone(),
-            variables: Self::template_variables(&self.template_prompt),
-            model: self.template_model.clone(),
-            size: self.template_size.clone(),
-            favorite: self.template_favorite,
-        };
-        if let Some(index) = self.editing_template {
-            if let Some(item) = self.store.state.templates.get_mut(index) {
-                *item = template;
+        self.confirm_parent = match target {
+            DeleteTarget::Channel(_) => settings_window_id(),
+            DeleteTarget::Category(_) | DeleteTarget::Template(_) => {
+                if self.show_template {
+                    template_picker_window_id()
+                } else {
+                    cpui::Window::MAIN
+                }
             }
+            DeleteTarget::CanvasSelection => cpui::Window::MAIN,
+        };
+        self.pending_delete = Some(target);
+        self.raise_windows.push(confirm_dialog_window_id());
+    }
+
+    fn delete_prompt_template_by_id(&mut self, id: &str) {
+        if let Some(index) = self
+            .store
+            .state
+            .templates
+            .iter()
+            .position(|template| template.id == id)
+        {
+            self.store.state.templates.remove(index);
+            self.store.persist();
+        }
+    }
+
+    fn delete_channel_by_id(&mut self, id: &str) {
+        let Some(index) = self
+            .store
+            .state
+            .channels
+            .iter()
+            .position(|channel| channel.id == id)
+        else {
+            return;
+        };
+        let removed = self.store.state.channels.remove(index);
+        if self.channel == removed.name {
+            self.channel = self
+                .store
+                .state
+                .channels
+                .first()
+                .map(|channel| channel.name.clone())
+                .unwrap_or_default();
+        }
+        if self.key_channel_id == id {
+            self.show_key_dialog = false;
+            self.key_value.clear();
+        }
+        self.settings_notice = Some(format!("已删除接口：{}", removed.name));
+        self.save();
+    }
+
+    fn confirm_delete_details(&self) -> Option<(String, String)> {
+        match self.pending_delete.as_ref()? {
+            DeleteTarget::Category(name) => {
+                let fallback = self
+                    .store
+                    .state
+                    .prompt_categories
+                    .iter()
+                    .find(|c| *c != name)
+                    .cloned()
+                    .unwrap_or_else(|| "未分类".into());
+                let count = self
+                    .store
+                    .state
+                    .templates
+                    .iter()
+                    .filter(|t| &t.category == name)
+                    .count();
+                Some((
+                    format!("确定删除分类「{name}」吗？"),
+                    format!(
+                        "该分类下的 {count} 个提示词模板不会被删除，将自动移入「{fallback}」分类。"
+                    ),
+                ))
+            }
+            DeleteTarget::Template(id) => {
+                let template = self.store.state.templates.iter().find(|t| &t.id == id)?;
+                Some((
+                    format!("确定删除模板「{}」吗？", template.name),
+                    "该提示词模板将被永久删除，此操作无法撤销。".into(),
+                ))
+            }
+            DeleteTarget::Channel(id) => {
+                let channel = self.store.state.channels.iter().find(|c| &c.id == id)?;
+                Some((
+                    format!("确定删除接口「{}」吗？", channel.name),
+                    "该接口的配置将从列表中移除；若它是当前默认接口，将自动切换到剩余的第一个接口。".into(),
+                ))
+            }
+            DeleteTarget::CanvasSelection => {
+                let count = self.canvas_scene.selected_ids.len();
+                if count == 0 {
+                    return None;
+                }
+                Some((
+                    format!("确定删除画布中选中的 {count} 个节点吗？"),
+                    "原图文件会保留在本地，不会从磁盘删除；删除后可通过撤销（⌘Z）恢复。".into(),
+                ))
+            }
+        }
+    }
+
+    fn perform_pending_delete(&mut self) {
+        match self.pending_delete.take() {
+            Some(DeleteTarget::Category(name)) => self.delete_prompt_category(&name),
+            Some(DeleteTarget::Template(id)) => self.delete_prompt_template_by_id(&id),
+            Some(DeleteTarget::Channel(id)) => self.delete_channel_by_id(&id),
+            Some(DeleteTarget::CanvasSelection) if !self.canvas_scene.selected_ids.is_empty() => {
+                let before = self.canvas_scene.clone();
+                self.canvas_scene.remove_selection();
+                self.commit_canvas_change(before);
+            }
+            Some(DeleteTarget::CanvasSelection) | None => {}
+        }
+    }
+
+    fn save_template_editor(&mut self) -> bool {
+        let name = self.template_name.trim().to_string();
+        let prompt = self.template_prompt.trim().to_string();
+        if name.is_empty() || prompt.is_empty() {
+            return false;
+        }
+        let mut category = self.template_category.trim().to_string();
+        if category.is_empty() || category == ALL_TEMPLATES_CATEGORY {
+            category = self
+                .store
+                .state
+                .prompt_categories
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "未分类".into());
+        }
+        if !self.store.state.prompt_categories.contains(&category) {
+            self.store.state.prompt_categories.push(category.clone());
+        }
+        let existing_index = self
+            .editing_template
+            .filter(|index| *index < self.store.state.templates.len());
+        let template = PromptTemplate {
+            id: existing_index
+                .map(|index| self.store.state.templates[index].id.clone())
+                .unwrap_or_else(|| Uuid::new_v4().to_string()),
+            name,
+            prompt,
+            category: category.clone(),
+        };
+        let saved_id = template.id.clone();
+        if let Some(index) = existing_index {
+            self.store.state.templates[index] = template;
         } else {
-            self.store.state.templates.push(template);
+            // 新建模板置顶插入，让下层选择模板列表/提示词库无需滚动即可立即看到。
+            self.store.state.templates.insert(0, template);
         }
         self.store.persist();
         self.show_prompt_editor = false;
         self.editing_template = None;
+        if self.show_template {
+            // 下层选择模板窗口仍开着：若当前筛选分类不包含刚保存的模板，自动切到其所在分类保证可见。
+            if self.picker_category != ALL_TEMPLATES_CATEGORY && self.picker_category != category {
+                self.picker_category = category.clone();
+            }
+            self.picker_highlight_id = Some(saved_id);
+            self.picker_highlight_until = Some(Instant::now() + Duration::from_secs(6));
+        }
+        if self.page == Page::Prompts
+            && self.prompt_category != ALL_TEMPLATES_CATEGORY
+            && self.prompt_category != category
+        {
+            self.prompt_category = category;
+        }
+        true
+    }
+
+    fn draw_projects(&mut self, ui: &mut Ui<'_>) {
+        let mut btn_theme = settings_button_theme(ui.theme());
+        btn_theme.radius = 8.0;
+        btn_theme.control_height = 36.0;
+        btn_theme.control_height_sm = 34.0;
+
+        let entries = self.store.state.canvas_projects.clone();
+        let mut project_cards = Vec::new();
+        for entry in entries {
+            let dir = PathBuf::from(&entry.dir);
+            let manifest = read_project_file(&dir).ok();
+            let name = manifest
+                .as_ref()
+                .map(|file| file.name.clone())
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| entry.name.clone());
+            let updated_at = manifest
+                .as_ref()
+                .map(|file| file.updated_at.as_str())
+                .filter(|value| !value.is_empty())
+                .unwrap_or(entry.updated_at.as_str())
+                .to_string();
+            let cover = manifest
+                .as_ref()
+                .and_then(|file| {
+                    file.scene
+                        .nodes
+                        .iter()
+                        .filter(|node| !node.collapsed)
+                        .chain(file.scene.nodes.iter())
+                        .find_map(|node| {
+                            let rel = file.assets.get(node.asset_index)?;
+                            let path = if Path::new(rel).is_absolute() {
+                                PathBuf::from(rel)
+                            } else if is_safe_relative_asset(rel) {
+                                dir.join(rel)
+                            } else {
+                                return None;
+                            };
+                            path.is_file().then_some(path)
+                        })
+                })
+                .and_then(|path| self.project_cover_bitmap(&path));
+            let available = manifest.is_some();
+            project_cards.push((dir, name, updated_at, cover, available));
+        }
+
+        let mut open_create = false;
+        let mut open_import = false;
+        let mut open_dir: Option<PathBuf> = None;
+        let mut notice_dismiss = false;
+
+        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+            ui.scroll()
+                .w_fill()
+                .h_fill()
+                .px(44)
+                .pt(32)
+                .pb(40)
+                .children(|ui| {
+                    ui.column().w_fill().gap(0).children(|ui| {
+                        ui.row().w_fill().items_center().gap(20).children(|ui| {
+                            ui.column().w_fill().gap(8).children(|ui| {
+                                ui.text("WORKSPACE")
+                                    .text_size(12)
+                                    .font_semibold()
+                                    .text_color(SUBTEXT);
+                                ui.text("项目")
+                                    .font_semibold()
+                                    .text_size(34)
+                                    .text_color(TEXT);
+                                ui.text("管理你的画布项目与创作素材，每个项目独立保存在所选目录")
+                                    .text_size(14)
+                                    .text_color(SUBTEXT);
+                            });
+                            ui.row().gap(10).items_center().children(|ui| {
+                                if ui.with_theme(btn_theme, |ui| {
+                                    ui.button("导入项目")
+                                        .icon(IconName::FolderOpen)
+                                        .outline()
+                                        .clicked()
+                                }) {
+                                    open_import = true;
+                                }
+                                if ui.with_theme(btn_theme, |ui| {
+                                    ui.button("新建项目")
+                                        .icon(IconName::Plus)
+                                        .primary()
+                                        .clicked()
+                                }) {
+                                    open_create = true;
+                                }
+                            });
+                        });
+                        ui.column().w_fill().pt(24).pb(26).children(|ui| {
+                            ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                        });
+
+                        if let Some(notice) = self.project_page_notice.clone() {
+                            ui.row()
+                                .w_fill()
+                                .p(12)
+                                .mb(20)
+                                .rounded(10)
+                                .bg(PANEL)
+                                .border(1, BORDER)
+                                .items_center()
+                                .gap(12)
+                                .children(|ui| {
+                                    ui.icon(IconName::Info).size(16).text_color(WARNING_COLOR);
+                                    ui.text(&notice)
+                                        .text_size(13)
+                                        .text_color(TEXT)
+                                        .w_fill()
+                                        .line_clamp(2);
+                                    if ui.with_theme(btn_theme, |ui| {
+                                        ui.button("知道了").ghost().small().clicked()
+                                    }) {
+                                        notice_dismiss = true;
+                                    }
+                                });
+                        }
+
+                        ui.flow().w_fill().gap(24).children(|ui| {
+                            // 首张卡片：新建项目
+                            let (_, new_resp) =
+                                ui.column()
+                                    .w(232)
+                                    .p(10)
+                                    .gap(0)
+                                    .rounded(12)
+                                    .bg(SURFACE)
+                                    .border(1, BORDER)
+                                    .children_with_response(|ui| {
+                                        ui.column()
+                                            .w_fill()
+                                            .h(174)
+                                            .rounded(8)
+                                            .bg(PANEL)
+                                            .border(1, SUBTEXT.alpha(0.45))
+                                            .border_dashed()
+                                            .items_center()
+                                            .justify_center()
+                                            .children(|ui| {
+                                                ui.icon(IconName::Plus)
+                                                    .size(30)
+                                                    .text_color(SUBTEXT);
+                                            });
+                                        ui.column().w_fill().px(4).pt(12).pb(8).gap(6).children(
+                                            |ui| {
+                                                ui.text("新建项目")
+                                                    .font_semibold()
+                                                    .text_size(14)
+                                                    .text_color(TEXT);
+                                                ui.text("从空白画布开始")
+                                                    .text_size(12)
+                                                    .text_color(SUBTEXT);
+                                            },
+                                        );
+                                    });
+                            if new_resp.hovered() {
+                                ui.set_cursor(cpui::CursorIcon::Pointer);
+                            }
+                            if new_resp.clicked() {
+                                open_create = true;
+                            }
+
+                            for (dir, name, updated_at, cover, available) in &project_cards {
+                                let subtitle = if *available {
+                                    format!("更新于 {}", format_project_date(updated_at))
+                                } else {
+                                    "项目目录不可用".to_string()
+                                };
+                                let (_, card_resp) = ui
+                                    .column()
+                                    .w(232)
+                                    .p(10)
+                                    .gap(0)
+                                    .rounded(12)
+                                    .bg(SURFACE)
+                                    .border(1, BORDER)
+                                    .children_with_response(|ui| {
+                                        ui.column()
+                                            .w_fill()
+                                            .h(174)
+                                            .rounded(8)
+                                            .bg(Color::hex(0x0E0F12))
+                                            .border(1, BORDER)
+                                            .items_center()
+                                            .justify_center()
+                                            .children(|ui| {
+                                                if let Some(bitmap) = cover {
+                                                    let (dw, dh) =
+                                                        fit_image_size(bitmap, 210.0, 172.0);
+                                                    ui.image(bitmap).size(dw, dh).alt("项目封面");
+                                                } else {
+                                                    ui.icon(IconName::Image).size(36).text_color(
+                                                        SUBTEXT.alpha(if *available {
+                                                            0.55
+                                                        } else {
+                                                            0.25
+                                                        }),
+                                                    );
+                                                }
+                                            });
+                                        ui.column().w_fill().px(4).pt(12).pb(8).gap(6).children(
+                                            |ui| {
+                                                ui.text(name)
+                                                    .font_semibold()
+                                                    .text_size(14)
+                                                    .text_color(if *available {
+                                                        TEXT
+                                                    } else {
+                                                        SUBTEXT
+                                                    })
+                                                    .line_clamp(1);
+                                                ui.text(&subtitle)
+                                                    .text_size(12)
+                                                    .text_color(SUBTEXT);
+                                            },
+                                        );
+                                    });
+                                if card_resp.hovered() {
+                                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                                }
+                                if card_resp.clicked() {
+                                    open_dir = Some(dir.clone());
+                                }
+                            }
+                        });
+                    });
+                });
+        });
+
+        if notice_dismiss {
+            self.project_page_notice = None;
+        }
+        if open_create {
+            self.open_project_form(ProjectFormMode::Create);
+        }
+        if open_import {
+            self.open_project_form(ProjectFormMode::Import);
+        }
+        if let Some(dir) = open_dir {
+            match self.import_or_open_canvas_project(&dir) {
+                Ok(()) => {
+                    self.project_page_notice = None;
+                }
+                Err(error) => {
+                    self.project_page_notice = Some(error);
+                }
+            }
+        }
+    }
+
+    fn draw_project_form_window(&mut self, ui: &mut Ui<'_>) {
+        if !self.show_project_form {
+            ui.close_window();
+            return;
+        }
+        use cpui::FileDialogOutcome;
+        match ui.file_dialog_outcome("project-form-folder") {
+            Some(FileDialogOutcome::Chosen([path])) => {
+                self.project_dir_input = path.to_string_lossy().into_owned();
+                self.project_form_error = None;
+            }
+            Some(FileDialogOutcome::Unavailable) => {
+                self.project_form_error =
+                    Some("当前系统无法打开目录选择框，请直接在输入框中填写目录路径".into());
+            }
+            _ => {}
+        }
+        let create = self.project_form_mode == ProjectFormMode::Create;
+        ui.set_title(if create {
+            "新建项目"
+        } else {
+            "导入项目"
+        });
+        let can_submit = !self.project_dir_input.trim().is_empty()
+            && (!create || !self.project_name_input.trim().is_empty());
+
+        let input_theme = dialog_input_theme(ui.theme());
+        let button_theme = dialog_button_theme(ui.theme());
+
+        if ui.key_pressed(Key::Escape) {
+            self.show_project_form = false;
+            self.project_form_error = None;
+            ui.close_window();
+            return;
+        }
+
+        let mut close_requested = false;
+        let mut pick_folder = false;
+        let mut submit_requested = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .gap(0)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.column().w_fill().h_fill().p(22).gap(14).children(|ui| {
+                    if create {
+                        ui.column().w_fill().gap(8).children(|ui| {
+                            ui.text("项目名称").text_size(13).text_color(TEXT);
+                            ui.with_theme(input_theme, |ui| {
+                                ui.text_input(&mut self.project_name_input)
+                                    .placeholder("请输入项目名称")
+                                    .autofocus()
+                                    .w_fill();
+                            });
+                        });
+                    }
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(if create {
+                            "保存目录（必须为空目录）"
+                        } else {
+                            "项目目录（需包含 project.json）"
+                        })
+                        .text_size(13)
+                        .text_color(TEXT);
+                        ui.row().w_fill().gap(10).items_center().children(|ui| {
+                            if ui.with_theme(input_theme, |ui| {
+                                ui.text_input(&mut self.project_dir_input)
+                                    .placeholder(if create {
+                                        "选择或输入一个空文件夹路径"
+                                    } else {
+                                        "选择或输入已有项目所在文件夹路径"
+                                    })
+                                    .w_fill()
+                                    .submitted()
+                            }) {
+                                submit_requested = true;
+                            }
+                            if ui.with_theme(button_theme, |ui| {
+                                ui.button("选择目录…")
+                                    .icon(IconName::FolderOpen)
+                                    .outline()
+                                    .clicked()
+                            }) {
+                                pick_folder = true;
+                            }
+                        });
+                    });
+                    ui.text(if create {
+                        "项目信息保存在该目录的 project.json 中，后续生成的图片保存到 assets/ 子目录。"
+                    } else {
+                        "导入后无需移动文件，后续生成的图片与画布修改都会直接保存到该项目目录。"
+                    })
+                    .text_size(12)
+                    .text_color(SUBTEXT)
+                    .w_fill()
+                    .line_clamp(2);
+                    if let Some(error) = self.project_form_error.clone() {
+                        ui.row()
+                            .w_fill()
+                            .p(10)
+                            .rounded(8)
+                            .bg(PANEL)
+                            .border(1, WARNING_COLOR.alpha(0.4))
+                            .children(|ui| {
+                                ui.text(error)
+                                    .text_size(12)
+                                    .text_color(WARNING_COLOR)
+                                    .w_fill();
+                            });
+                    }
+                });
+                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.row()
+                    .w_fill()
+                    .h(64)
+                    .px(22)
+                    .items_center()
+                    .justify_end()
+                    .gap(10)
+                    .bg(SURFACE)
+                    .children(|ui| {
+                        if ui.with_theme(button_theme, |ui| {
+                            ui.button("取消").outline().w(84).clicked()
+                        }) {
+                            close_requested = true;
+                        }
+                        if ui.with_theme(button_theme, |ui| {
+                            ui.button(if create { "创建并打开" } else { "导入并打开" })
+                                .icon(IconName::Check)
+                                .primary()
+                                .w(132)
+                                .disabled(!can_submit)
+                                .clicked()
+                        }) {
+                            submit_requested = true;
+                        }
+                    });
+            });
+
+        if pick_folder {
+            ui.show_file_dialog(
+                "project-form-folder",
+                FileDialog::open_folder().title(if create {
+                    "选择空目录作为项目保存位置"
+                } else {
+                    "选择要导入的项目目录"
+                }),
+            );
+        }
+        if close_requested {
+            self.show_project_form = false;
+            self.project_form_error = None;
+            ui.close_window();
+            return;
+        }
+        if submit_requested && can_submit {
+            let dir = PathBuf::from(self.project_dir_input.trim());
+            let result = if create {
+                let name = self.project_name_input.clone();
+                self.create_canvas_project(&name, &dir)
+            } else {
+                self.import_or_open_canvas_project(&dir)
+            };
+            match result {
+                Ok(()) => {
+                    ui.close_window();
+                }
+                Err(error) => {
+                    self.project_form_error = Some(error);
+                }
+            }
+        }
     }
 
     fn draw_prompts(&mut self, ui: &mut Ui<'_>) {
         let mut category = self.prompt_category.clone();
+        if category != ALL_TEMPLATES_CATEGORY
+            && !self.store.state.prompt_categories.contains(&category)
+        {
+            category = ALL_TEMPLATES_CATEGORY.into();
+        }
         let mut btn_theme = settings_button_theme(ui.theme());
         btn_theme.radius = 8.0;
         btn_theme.control_height = 34.0;
         btn_theme.control_height_sm = 32.0;
         let mut control_theme = settings_control_theme(ui.theme());
         control_theme.radius = 8.0;
-        let mut nav_theme = ui.theme();
-        nav_theme.row_height = 38.0;
-        nav_theme.radius_sm = 8.0;
-        nav_theme.muted = ACCENT_DARK;
-        nav_theme.foreground = TEXT;
-        nav_theme.muted_foreground = SUBTEXT;
-        nav_theme.font_size = 14.0;
+        control_theme.border = BORDER;
+        control_theme.surface = PANEL;
 
-        let scene_count = self
-            .store
-            .state
-            .templates
-            .iter()
-            .filter(|t| t.category == "场景改图")
-            .count();
-        let style_count = self
-            .store
-            .state
-            .templates
-            .iter()
-            .filter(|t| t.category == "风格模板")
-            .count();
-        let compose_count = self
-            .store
-            .state
-            .templates
-            .iter()
-            .filter(|t| t.category == "构图模板")
-            .count();
-        let fav_count = self
-            .store
-            .state
-            .templates
-            .iter()
-            .filter(|t| t.favorite)
-            .count();
         let total_count = self.store.state.templates.len();
-        let categories = [
-            ("全部模板", IconName::Layers, total_count),
-            ("场景改图", IconName::Image, scene_count),
-            ("风格模板", IconName::Palette, style_count),
-            ("构图模板", IconName::Crop, compose_count),
-            ("我的收藏", IconName::Star, fav_count),
-        ];
+        let sidebar_categories = self.store.state.prompt_categories.clone();
 
         ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
             ui.row()
@@ -5935,7 +8245,7 @@ impl Workbench {
                             .font_semibold()
                             .text_size(24)
                             .text_color(TEXT);
-                        ui.text("变量模板 · 参数预设 · 本地管理")
+                        ui.text("标题 · 分类 · 内容，一键复用到工作台")
                             .text_size(13)
                             .text_color(SUBTEXT);
                     });
@@ -5952,41 +8262,125 @@ impl Workbench {
             ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
 
             ui.row().w_fill().h_fill().gap(0).children(|ui| {
+                let mut open_add = false;
+                let mut select_category: Option<String> = None;
+                let mut edit_category: Option<String> = None;
+                let mut delete_category: Option<String> = None;
+
                 ui.column()
-                    .w(232)
+                    .w(252)
                     .h_fill()
-                    .px(10)
-                    .pt(20)
-                    .pb(20)
-                    .gap(4)
+                    .px(12)
+                    .pt(18)
+                    .pb(16)
+                    .gap(8)
                     .bg(SURFACE)
                     .children(|ui| {
                         ui.row()
                             .w_fill()
-                            .px(10)
-                            .pb(8)
+                            .h(28)
+                            .pb(6)
+                            .justify_center()
                             .items_center()
                             .children(|ui| {
                                 ui.text("分类")
-                                    .text_size(13)
+                                    .text_size(17)
                                     .font_semibold()
-                                    .text_color(SUBTEXT);
+                                    .text_color(TEXT);
                             });
-                        ui.with_theme(nav_theme, |ui| {
-                            for (label, icon, count) in categories {
-                                ui.sidebar_item(&mut category, label.to_string(), label)
-                                    .icon(icon)
-                                    .badge(count.to_string());
+
+                        ui.scroll().w_fill().h_fill().gap(0).children(|ui| {
+                            if prompt_category_row(
+                                ui,
+                                IconName::Layers,
+                                ALL_TEMPLATES_CATEGORY,
+                                category == ALL_TEMPLATES_CATEGORY,
+                                Some(total_count),
+                                false,
+                            )
+                            .0
+                            {
+                                select_category = Some(ALL_TEMPLATES_CATEGORY.into());
+                            }
+                            ui.row().w_fill().px(6).py(5).children(|ui| {
+                                ui.column().w_fill().h(1).bg(SUBTEXT.alpha(0.14));
+                            });
+                            for cat in &sidebar_categories {
+                                let count = self
+                                    .store
+                                    .state
+                                    .templates
+                                    .iter()
+                                    .filter(|t| &t.category == cat)
+                                    .count();
+                                let (clicked, edit, delete) = prompt_category_row(
+                                    ui,
+                                    IconName::Folder,
+                                    cat,
+                                    category == *cat,
+                                    Some(count),
+                                    true,
+                                );
+                                if clicked {
+                                    select_category = Some(cat.clone());
+                                }
+                                if edit {
+                                    edit_category = Some(cat.clone());
+                                }
+                                if delete {
+                                    delete_category = Some(cat.clone());
+                                }
+                                ui.row().w_fill().px(6).py(5).children(|ui| {
+                                    ui.column().w_fill().h(1).bg(SUBTEXT.alpha(0.14));
+                                });
                             }
                         });
-                        ui.spacer();
-                        ui.column().w_fill().px(10).pt(12).gap(4).children(|ui| {
-                            ui.text("点击「使用」可将模板与参数")
-                                .text_size(12)
-                                .text_color(SUBTEXT);
-                            ui.text("直接带入工作台").text_size(12).text_color(SUBTEXT);
-                        });
+
+                        let box_border = SUBTEXT.alpha(0.45);
+                        let box_fg = SUBTEXT;
+                        let (_, add_resp) = ui
+                            .row()
+                            .w_fill()
+                            .h(42)
+                            .mt(4)
+                            .justify_center()
+                            .items_center()
+                            .gap(6)
+                            .rounded(8)
+                            .border(1, box_border)
+                            .border_dashed()
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Plus).size(15).text_color(box_fg);
+                                ui.text("添加分类").text_size(13).text_color(box_fg);
+                            });
+                        if add_resp.hovered() {
+                            ui.set_cursor(cpui::CursorIcon::Pointer);
+                        }
+                        if add_resp.clicked() {
+                            open_add = true;
+                        }
                     });
+
+                if open_add {
+                    self.open_category_form(None);
+                }
+                if let Some(target) = edit_category {
+                    self.open_category_form(Some(&target));
+                }
+                if let Some(target) = delete_category {
+                    self.request_delete(DeleteTarget::Category(target));
+                }
+                if let Some(selected) = select_category {
+                    category = selected;
+                }
+                if category != ALL_TEMPLATES_CATEGORY
+                    && !self.store.state.prompt_categories.contains(&category)
+                {
+                    category = ALL_TEMPLATES_CATEGORY.into();
+                }
+                if category != self.prompt_category {
+                    self.prompt_category = category.clone();
+                }
 
                 ui.column().w_fill().h_fill().gap(0).children(|ui| {
                     ui.row()
@@ -5996,19 +8390,14 @@ impl Workbench {
                         .items_center()
                         .gap(16)
                         .children(|ui| {
-                            let heading = if category == "全部模板" {
-                                "最近使用".to_string()
-                            } else {
-                                category.clone()
-                            };
-                            ui.text(&heading)
+                            ui.text(&category)
                                 .font_semibold()
                                 .text_size(16)
                                 .text_color(TEXT);
                             ui.spacer();
                             ui.with_theme(control_theme, |ui| {
                                 ui.text_input(&mut self.prompt_search)
-                                    .placeholder("搜索模板、变量或模型…")
+                                    .placeholder("搜索标题或内容…")
                                     .icon(IconName::Search)
                                     .w(260);
                             });
@@ -6030,21 +8419,13 @@ impl Workbench {
                                 .cloned()
                                 .enumerate()
                                 .filter(|(_, t)| {
-                                    let in_category = category == "全部模板"
-                                        || (category == "我的收藏" && t.favorite)
-                                        || t.category == category;
-                                    if !in_category {
+                                    if category != ALL_TEMPLATES_CATEGORY && t.category != category
+                                    {
                                         return false;
                                     }
-                                    if query.is_empty() {
-                                        return true;
-                                    }
-                                    t.name.to_lowercase().contains(query.as_str())
+                                    query.is_empty()
+                                        || t.name.to_lowercase().contains(query.as_str())
                                         || t.prompt.to_lowercase().contains(query.as_str())
-                                        || t.model.to_lowercase().contains(query.as_str())
-                                        || t.variables
-                                            .iter()
-                                            .any(|v| v.to_lowercase().contains(query.as_str()))
                                 })
                                 .collect();
 
@@ -6072,7 +8453,7 @@ impl Workbench {
                                         .font_semibold()
                                         .text_size(16)
                                         .text_color(TEXT);
-                                        ui.text("可以新建一个提示词模板，或换个分类与关键词试试")
+                                        ui.text("可以新建一个模板，或换个分类与关键词试试")
                                             .text_size(13)
                                             .text_color(SUBTEXT);
                                         ui.column().pt(8).children(|ui| {
@@ -6090,22 +8471,15 @@ impl Workbench {
 
                             let mut edit_index = None;
                             let mut use_index = None;
-                            let mut favorite_index = None;
-                            let mut delete_index = None;
+                            let mut delete_template_id: Option<String> = None;
                             for (index, t) in templates {
-                                let is_active = index == self.active_template;
-                                let border_color = if is_active {
-                                    ACCENT.alpha(0.45)
-                                } else {
-                                    BORDER
-                                };
                                 ui.column()
                                     .w_fill()
-                                    .gap(12)
+                                    .gap(10)
                                     .p(18)
                                     .rounded(12)
                                     .bg(SURFACE)
-                                    .border(1, border_color)
+                                    .border(1, BORDER)
                                     .children(|ui| {
                                         ui.row().w_fill().items_center().gap(10).children(|ui| {
                                             ui.text(&t.name)
@@ -6122,40 +8496,17 @@ impl Workbench {
                                                         .text_size(12)
                                                         .text_color(ACCENT);
                                                 });
-                                            if t.favorite {
-                                                ui.icon(IconName::Star)
-                                                    .size(14)
-                                                    .text_color(WARNING_COLOR);
-                                            }
-                                            ui.spacer();
-                                            ui.text(format!("{} · {}", t.model, t.size))
-                                                .text_size(13)
-                                                .text_color(SUBTEXT);
                                         });
-                                        ui.text(&t.prompt).text_size(14).text_color(TEXT);
-                                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                            ui.row().items_center().gap(6).children(|ui| {
-                                                if t.variables.is_empty() {
-                                                    ui.text("无变量 · 直接复用")
-                                                        .text_size(12)
-                                                        .text_color(SUBTEXT);
-                                                } else {
-                                                    for v in &t.variables {
-                                                        ui.row()
-                                                            .px(8)
-                                                            .py(3)
-                                                            .rounded(6)
-                                                            .bg(Color::hex(0x282044))
-                                                            .children(|ui| {
-                                                                ui.text(format!("{{{v}}}"))
-                                                                    .text_size(12)
-                                                                    .text_color(ACCENT);
-                                                            });
-                                                    }
-                                                }
-                                            });
-                                            ui.spacer();
-                                            ui.row().items_center().gap(6).children(|ui| {
+                                        ui.text(&t.prompt)
+                                            .text_size(14)
+                                            .text_color(SUBTEXT)
+                                            .line_clamp(4);
+                                        ui.row()
+                                            .w_fill()
+                                            .justify_end()
+                                            .items_center()
+                                            .gap(8)
+                                            .children(|ui| {
                                                 let mut del_theme = btn_theme;
                                                 del_theme.foreground = SUBTEXT;
                                                 del_theme.muted = MUTED;
@@ -6168,36 +8519,8 @@ impl Workbench {
                                                         .tooltip("删除模板")
                                                         .clicked()
                                                 }) {
-                                                    delete_index = Some(index);
+                                                    delete_template_id = Some(t.id.clone());
                                                 }
-                                                let mut fav_theme = btn_theme;
-                                                fav_theme.foreground = if t.favorite {
-                                                    WARNING_COLOR
-                                                } else {
-                                                    SUBTEXT
-                                                };
-                                                if ui.with_theme(fav_theme, |ui| {
-                                                    ui.button(if t.favorite {
-                                                        "取消收藏"
-                                                    } else {
-                                                        "收藏模板"
-                                                    })
-                                                    .icon(IconName::Star)
-                                                    .icon_only()
-                                                    .ghost()
-                                                    .small()
-                                                    .tooltip(if t.favorite {
-                                                        "取消收藏"
-                                                    } else {
-                                                        "加入收藏"
-                                                    })
-                                                    .clicked()
-                                                }) {
-                                                    favorite_index = Some(index);
-                                                }
-                                            });
-                                            ui.column().w(10);
-                                            ui.row().items_center().gap(8).children(|ui| {
                                                 if ui.with_theme(btn_theme, |ui| {
                                                     ui.button("编辑")
                                                         .variant(cpui::ButtonVariant::Secondary)
@@ -6216,7 +8539,6 @@ impl Workbench {
                                                     use_index = Some(index);
                                                 }
                                             });
-                                        });
                                     });
                             }
 
@@ -6226,20 +8548,8 @@ impl Workbench {
                             if let Some(index) = use_index {
                                 self.use_template(index);
                             }
-                            if let Some(index) = favorite_index
-                                && let Some(template) = self.store.state.templates.get_mut(index)
-                            {
-                                template.favorite = !template.favorite;
-                                self.store.persist();
-                            }
-                            if let Some(index) = delete_index
-                                && index < self.store.state.templates.len()
-                            {
-                                self.store.state.templates.remove(index);
-                                self.active_template = self
-                                    .active_template
-                                    .min(self.store.state.templates.len().saturating_sub(1));
-                                self.store.persist();
+                            if let Some(id) = delete_template_id {
+                                self.request_delete(DeleteTarget::Template(id));
                             }
                         });
                 });
@@ -6271,7 +8581,7 @@ impl Workbench {
         let sections = [
             (
                 "接口",
-                "接口 通道 模型 协议 密钥 api 地址 供应商 默认 接口地址",
+                "接口 通道 模型 协议 密钥 api 地址 供应商 默认 接口地址 粒度 清晰度 分辨率 1K 2K 4K 8K",
                 IconName::Server,
             ),
             (
@@ -6284,7 +8594,11 @@ impl Workbench {
                 "数据 资料库 备份 恢复 sqlite 存储 路径 位置 导出",
                 IconName::Database,
             ),
-            ("关于", "关于 版本 框架 cpui 许可 版权 信息", IconName::Info),
+            (
+                "关于",
+                "关于 版本 框架 cpui 许可 版权 信息 更新 升级 自动更新 检查更新",
+                IconName::Info,
+            ),
         ];
         let visible: Vec<(&'static str, IconName)> = sections
             .iter()
@@ -6305,10 +8619,10 @@ impl Workbench {
         }
         let section_before = self.settings_section.clone();
 
-        let mut close_requested = false;
         let mut add_interface = false;
-        let mut remove_interface: Option<usize> = None;
+        let mut remove_interface_id: Option<String> = None;
         let mut default_interface: Option<String> = None;
+        let mut new_interface_granularity_click: Option<String> = None;
 
         ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
             ui.row().w_fill().h_fill().gap(0).children(|ui| {
@@ -6319,44 +8633,27 @@ impl Workbench {
                     .bg(SURFACE)
                     .children(|ui| {
                         if cfg!(target_os = "macos") {
+                            // 顶部留给系统原生红绿灯，可拖动窗口、双击缩放（CPUI integrated_title_bar）。
+                            let bar_h = ui.title_bar_insets().height.max(32.0);
                             ui.row()
                                 .w_fill()
-                                .h(44)
-                                .pl(18)
-                                .items_center()
-                                .children(|ui| {
-                                    draw_window_controls(
-                                        ui,
-                                        &mut close_requested,
-                                        "关闭设置（Esc）",
-                                    );
-                                });
-                            ui.row()
-                                .w_fill()
-                                .h(46)
-                                .px(18)
-                                .items_center()
-                                .children(|ui| {
-                                    settings_search_input(
-                                        ui,
-                                        &mut self.settings_query,
-                                        control_theme,
-                                    );
-                                });
-                        } else {
-                            ui.row()
-                                .w_fill()
-                                .h(56)
-                                .px(12)
-                                .items_center()
-                                .children(|ui| {
-                                    settings_search_input(
-                                        ui,
-                                        &mut self.settings_query,
-                                        control_theme,
-                                    );
-                                });
+                                .h(bar_h)
+                                .bg(SURFACE)
+                                .drag_window()
+                                .children(|_| {});
                         }
+                        ui.row()
+                            .w_fill()
+                            .h(56)
+                            .px(12)
+                            .items_center()
+                            .children(|ui| {
+                                settings_search_input(
+                                    ui,
+                                    &mut self.settings_query,
+                                    control_theme,
+                                );
+                            });
                         ui.column()
                             .w_fill()
                             .h_fill()
@@ -6403,6 +8700,7 @@ impl Workbench {
                         .pr(14)
                         .items_center()
                         .gap(8)
+                        .drag_window()
                         .children(|ui| {
                             ui.text("设置").text_size(15).text_color(SUBTEXT);
                             ui.icon(IconName::ChevronRight)
@@ -6412,14 +8710,6 @@ impl Workbench {
                                 .font_semibold()
                                 .text_size(15)
                                 .text_color(TEXT);
-                            ui.spacer();
-                            if !cfg!(target_os = "macos") {
-                                draw_window_controls(
-                                    ui,
-                                    &mut close_requested,
-                                    "关闭设置（Esc）",
-                                );
-                            }
                         });
                     ui.scroll()
                         .w_fill()
@@ -6615,6 +8905,7 @@ impl Workbench {
                                                 .text_color(SUBTEXT);
                                             });
                                     });
+                                self.draw_software_update_card(ui);
                                 ui.column().w_fill().gap(0).children(|ui| {
                                     settings_group_heading(ui, "关于 Lumen");
                                     ui.column()
@@ -6712,6 +9003,7 @@ impl Workbench {
                                                             .w(210)
                                                             .changed()
                                                         }) {
+                                                            self.normalize_resolution_for_channel();
                                                             self.save();
                                                         }
                                                     });
@@ -6777,13 +9069,42 @@ impl Workbench {
                                                             .text_size(13)
                                                             .text_color(SUBTEXT);
                                                     });
-                                                    ui.with_theme(control_theme, |ui| {
+                                                    let protocol_changed = ui.with_theme(control_theme, |ui| {
                                                         ui.select(
                                                             &mut self.interface_protocol,
                                                             &protocol_choices,
                                                         )
-                                                        .w(210);
+                                                        .w(210)
+                                                        .changed()
                                                     });
+                                                    if protocol_changed {
+                                                        self.interface_granularities =
+                                                            default_interface_granularities(
+                                                                &self.interface_protocol,
+                                                            );
+                                                    }
+                                                });
+                                            settings_divider(ui);
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(11)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(4).children(|ui| {
+                                                        ui.text("支持粒度")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("勾选后工作台参数面板只显示这些清晰度档位")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT);
+                                                    });
+                                                    new_interface_granularity_click =
+                                                        settings_granularity_chips(
+                                                            ui,
+                                                            &self.interface_granularities,
+                                                        );
                                                 });
                                             settings_divider(ui);
                                             ui.row()
@@ -6850,6 +9171,7 @@ impl Workbench {
                                             let is_default = self.channel == channel.name;
                                             let mut endpoint = channel.base_url.clone();
                                             let mut endpoint_changed = false;
+                                            let mut card_granularity_click: Option<String> = None;
                                             let mut open_key_dialog = false;
                                             let mut test_connection = false;
 
@@ -6947,6 +9269,28 @@ impl Workbench {
                                                     ui.row()
                                                         .w_fill()
                                                         .px(14)
+                                                        .py(10)
+                                                        .items_center()
+                                                        .gap(12)
+                                                        .children(|ui| {
+                                                            ui.column().w_fill().gap(4).children(|ui| {
+                                                                ui.text("支持粒度")
+                                                                    .text_size(14)
+                                                                    .text_color(TEXT);
+                                                                ui.text("参数面板动态显示勾选的粒度")
+                                                                    .text_size(12)
+                                                                    .text_color(SUBTEXT);
+                                                            });
+                                                            card_granularity_click =
+                                                                settings_granularity_chips(
+                                                                    ui,
+                                                                    &channel.supported_granularities(),
+                                                                );
+                                                        });
+                                                    settings_divider(ui);
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .px(14)
                                                         .py(11)
                                                         .items_center()
                                                         .gap(8)
@@ -7001,7 +9345,7 @@ impl Workbench {
                                                                     .small()
                                                                     .clicked()
                                                             }) {
-                                                                remove_interface = Some(index);
+                                                                remove_interface_id = Some(channel.id.clone());
                                                             }
                                                         });
                                                 });
@@ -7009,6 +9353,14 @@ impl Workbench {
                                             if endpoint_changed {
                                                 self.store.state.channels[index].base_url = endpoint;
                                                 self.store.persist();
+                                            }
+                                            if let Some(target) = card_granularity_click {
+                                                let mut next = self.store.state.channels[index]
+                                                    .supported_granularities();
+                                                toggle_granularity_in_list(&mut next, &target);
+                                                self.store.state.channels[index].granularities = next;
+                                                self.normalize_resolution_for_channel();
+                                                self.save();
                                             }
                                             if open_key_dialog {
                                                 self.key_channel_id = channel.id.clone();
@@ -7065,6 +9417,9 @@ impl Workbench {
         if self.settings_section != section_before {
             self.settings_notice = None;
         }
+        if let Some(target) = new_interface_granularity_click {
+            toggle_granularity_in_list(&mut self.interface_granularities, &target);
+        }
         if add_interface {
             let name = self.interface_name.trim().to_string();
             let model = self.interface_model.trim().to_string();
@@ -7093,62 +9448,317 @@ impl Workbench {
                     model,
                     enabled: true,
                     protocol: self.interface_protocol.clone(),
+                    granularities: sanitize_granularities(&self.interface_granularities),
                 });
                 self.channel = name;
+                self.normalize_resolution_for_channel();
                 self.interface_name.clear();
                 self.interface_model.clear();
                 self.interface_url.clear();
+                self.interface_granularities =
+                    default_interface_granularities(&self.interface_protocol);
                 self.settings_notice = Some("接口已添加，请设置对应的 API Key".into());
                 self.save();
             }
         }
         if let Some(name) = default_interface {
             self.channel = name;
+            self.normalize_resolution_for_channel();
             self.save();
         }
-        if let Some(index) = remove_interface
-            && index < self.store.state.channels.len()
+        if let Some(id) = remove_interface_id {
+            self.request_delete(DeleteTarget::Channel(id));
+        }
+    }
+
+    /// 打开独立设置窗口；若已打开（或最小化）CPUI 会将其前置并取消最小化，不会重复创建窗口。
+    fn open_settings_window(&mut self, ui: &mut Ui<'_>) {
+        ui.open_window(settings_window_id(), settings_window_options());
+        self.show_settings = true;
+    }
+
+    /// 独立原生设置窗口的完整内容（在 `ui.window() == settings_window_id()` 时调用）。
+    fn draw_settings_window(&mut self, ui: &mut Ui<'_>) {
+        self.poll_connection();
+        self.poll_updates(ui);
+        if self.connection_busy {
+            ui.request_repaint_after(Duration::from_millis(100));
+        }
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(settings_window_id());
+            ui.close_window();
+            return;
+        }
+        self.draw_settings(ui);
+    }
+
+    fn draw_template_picker_window(&mut self, ui: &mut Ui<'_>) {
+        ui.set_title("选择提示词模板");
+        if !self.show_template {
+            ui.close_window();
+            return;
+        }
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(template_picker_window_id());
+            ui.close_window();
+            return;
+        }
+        if self.picker_category != ALL_TEMPLATES_CATEGORY
+            && !self
+                .store
+                .state
+                .prompt_categories
+                .contains(&self.picker_category)
         {
-            let removed = self.store.state.channels.remove(index);
-            if self.channel == removed.name {
-                self.channel = self
-                    .store
-                    .state
-                    .channels
-                    .first()
-                    .map(|channel| channel.name.clone())
-                    .unwrap_or_default();
-            }
-            self.settings_notice = Some(format!("已删除接口：{}", removed.name));
-            self.save();
+            self.picker_category = ALL_TEMPLATES_CATEGORY.into();
         }
-        if close_requested {
-            self.show_settings = false;
+        let now = Instant::now();
+        let highlight_id = match self.picker_highlight_until {
+            Some(until) if until > now => self.picker_highlight_id.clone(),
+            _ => None,
+        };
+        if self.picker_highlight_until.is_some() && highlight_id.is_none() {
+            self.picker_highlight_id = None;
+            self.picker_highlight_until = None;
         }
-    }
+        let footer_h = 52.0;
 
-    fn draw_template_dialog(&mut self, ui: &mut Ui<'_>) {
-        ui.text("选择提示词模板").font_semibold();
-        for i in 0..self.store.state.templates.len() {
-            let name = self.store.state.templates[i].name.clone();
-            let prompt = self.store.state.templates[i].prompt.clone();
-            if ui
-                .button(name)
-                .icon(IconName::Bookmark)
-                .outline()
+        let categories = self.store.state.prompt_categories.clone();
+        let picker_category = self.picker_category.clone();
+        let filtered: Vec<(usize, PromptTemplate)> = self
+            .store
+            .state
+            .templates
+            .iter()
+            .cloned()
+            .enumerate()
+            .filter(|(_, t)| {
+                picker_category == ALL_TEMPLATES_CATEGORY || t.category == picker_category
+            })
+            .collect();
+        let picker_count = filtered.len();
+        let mut btn_theme = settings_button_theme(ui.theme());
+        btn_theme.radius = 8.0;
+        btn_theme.control_height = 32.0;
+        btn_theme.control_height_sm = 30.0;
+
+        let mut select_category: Option<String> = None;
+        let mut apply_index: Option<usize> = None;
+        let mut create_new = false;
+
+        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+            ui.row().w_fill().h_fill().gap(0).children(|ui| {
+                ui.column()
+                    .w(220)
+                    .h_fill()
+                    .px(10)
+                    .py(12)
+                    .bg(SURFACE)
+                    .children(|ui| {
+                        ui.scroll().w_fill().h_fill().gap(2).children(|ui| {
+                            if prompt_category_row(
+                                ui,
+                                IconName::Layers,
+                                ALL_TEMPLATES_CATEGORY,
+                                picker_category == ALL_TEMPLATES_CATEGORY,
+                                Some(self.store.state.templates.len()),
+                                false,
+                            )
+                            .0
+                            {
+                                select_category = Some(ALL_TEMPLATES_CATEGORY.into());
+                            }
+                            for cat in &categories {
+                                let count = self
+                                    .store
+                                    .state
+                                    .templates
+                                    .iter()
+                                    .filter(|t| &t.category == cat)
+                                    .count();
+                                if prompt_category_row(
+                                    ui,
+                                    IconName::Folder,
+                                    cat,
+                                    picker_category == *cat,
+                                    Some(count),
+                                    false,
+                                )
+                                .0
+                                {
+                                    select_category = Some(cat.clone());
+                                }
+                            }
+                        });
+                    });
+                ui.column().w(1).h_fill().bg(SETTINGS_DIVIDER);
+                ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .h(48)
+                        .px(18)
+                        .items_center()
+                        .gap(10)
+                        .children(|ui| {
+                            ui.text(&picker_category)
+                                .font_semibold()
+                                .text_size(14)
+                                .text_color(TEXT);
+                            ui.text(format!("共 {picker_count} 条"))
+                                .text_size(12)
+                                .text_color(SUBTEXT);
+                            ui.spacer();
+                            if ui.with_theme(btn_theme, |ui| {
+                                ui.button("新建模板")
+                                    .icon(IconName::Plus)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            }) {
+                                create_new = true;
+                            }
+                        });
+                    ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                    ui.scroll()
+                        .w_fill()
+                        .h_fill()
+                        .px(18)
+                        .py(14)
+                        .gap(10)
+                        .children(|ui| {
+                            if filtered.is_empty() {
+                                ui.column()
+                                    .w_fill()
+                                    .py(56)
+                                    .gap(10)
+                                    .rounded(12)
+                                    .bg(SURFACE)
+                                    .items_center()
+                                    .children(|ui| {
+                                        ui.icon(IconName::Bookmark).size(26).text_color(SUBTEXT);
+                                        ui.text("该分类暂无提示词模板")
+                                            .font_semibold()
+                                            .text_size(14)
+                                            .text_color(TEXT);
+                                        ui.text("可以新建一个模板，或切换左侧其他分类")
+                                            .text_size(12)
+                                            .text_color(SUBTEXT);
+                                        ui.column().pt(6).children(|ui| {
+                                            if ui.with_theme(btn_theme, |ui| {
+                                                ui.button("新建模板")
+                                                    .icon(IconName::Plus)
+                                                    .primary()
+                                                    .small()
+                                                    .clicked()
+                                            }) {
+                                                create_new = true;
+                                            }
+                                        });
+                                    });
+                            }
+                            for (index, t) in &filtered {
+                                let highlighted = highlight_id.as_deref() == Some(t.id.as_str());
+                                let mut use_clicked = false;
+                                let (_, card_response) = ui
+                                    .row()
+                                    .w_fill()
+                                    .p(14)
+                                    .gap(14)
+                                    .rounded(10)
+                                    .bg(if highlighted {
+                                        Color::hex(0x252338)
+                                    } else {
+                                        SURFACE
+                                    })
+                                    .border(1, if highlighted { ACCENT } else { BORDER })
+                                    .items_center()
+                                    .children_with_response(|ui| {
+                                        ui.column().w_fill().gap(6).children(|ui| {
+                                            ui.row().w_fill().items_center().gap(8).children(
+                                                |ui| {
+                                                    ui.text(&t.name)
+                                                        .font_semibold()
+                                                        .text_size(14)
+                                                        .text_color(TEXT)
+                                                        .line_clamp(1);
+                                                    ui.row()
+                                                        .px(7)
+                                                        .py(2)
+                                                        .rounded(5)
+                                                        .bg(ACCENT_DARK)
+                                                        .children(|ui| {
+                                                            ui.text(&t.category)
+                                                                .text_size(11)
+                                                                .text_color(ACCENT);
+                                                        });
+                                                },
+                                            );
+                                            ui.text(&t.prompt)
+                                                .text_size(13)
+                                                .text_color(SUBTEXT)
+                                                .line_clamp(3);
+                                        });
+                                        if ui.with_theme(btn_theme, |ui| {
+                                            ui.button("使用").primary().small().clicked()
+                                        }) {
+                                            use_clicked = true;
+                                        }
+                                    });
+                                if card_response.hovered() {
+                                    ui.set_cursor(cpui::CursorIcon::Pointer);
+                                }
+                                if use_clicked || card_response.clicked() {
+                                    apply_index = Some(*index);
+                                }
+                            }
+                        });
+                });
+            });
+
+            ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+            ui.row()
                 .w_fill()
-                .clicked()
-            {
-                self.active_template = i;
-                self.prompt = prompt;
-                self.save();
-                self.show_template = false;
-                ui.close_dialog("template");
-            }
+                .h(footer_h)
+                .px(22)
+                .items_center()
+                .bg(SURFACE)
+                .children(|ui| {
+                    ui.text("点击右侧模板填入提示词输入框 · Esc 关闭窗口")
+                        .text_size(12)
+                        .text_color(SUBTEXT);
+                });
+        });
+
+        if highlight_id.is_some() {
+            ui.request_repaint_after(Duration::from_millis(250));
+        }
+        if let Some(category) = select_category {
+            self.picker_category = category;
+        }
+        if create_new {
+            // 多弹窗共存：保留「选择提示词模板」窗口在底层显示，只把「新建模板」窗口叠放到它上方。
+            self.begin_template_editor_from(None, template_picker_window_id());
+        } else if let Some(index) = apply_index
+            && let Some(template) = self.store.state.templates.get(index)
+        {
+            self.prompt = template.prompt.clone();
+            self.save();
+            self.close_dialog_tree(template_picker_window_id());
+            ui.close_window();
         }
     }
 
-    fn draw_key_dialog(&mut self, ui: &mut Ui<'_>) {
+    fn draw_key_dialog_window(&mut self, ui: &mut Ui<'_>) {
+        if !self.show_key_dialog {
+            ui.close_window();
+            return;
+        }
+        ui.set_title("设置 API Key");
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(key_dialog_window_id());
+            ui.close_window();
+            return;
+        }
         let channel_name = self
             .store
             .state
@@ -7157,33 +9767,226 @@ impl Workbench {
             .find(|channel| channel.id == self.key_channel_id)
             .map(|channel| channel.name.clone())
             .unwrap_or_else(|| "当前通道".into());
-        ui.text(format!("设置 {channel_name} 的 API Key"))
-            .font_semibold();
-        ui.text("密钥只写入系统凭据管理器，不会写入 JSON、SQLite 或项目导出包。")
-            .text_sm()
-            .muted();
-        ui.text_input(&mut self.key_value)
-            .placeholder("API Key")
-            .w_fill();
-        if let Some(note) = &self.key_notice {
-            ui.text(note).text_sm().text_color(GREEN);
-        }
-        ui.row().gap(8).children(|ui| {
-            if ui.button("取消").outline().clicked() {
-                self.show_key_dialog = false;
-                ui.close_dialog("key");
-            }
-            if ui.button("保存密钥").primary().clicked() {
-                match CredentialStore::set(&self.key_channel_id, &self.key_value) {
-                    Ok(()) => {
-                        self.key_notice = Some("已保存到系统凭据管理器".into());
-                        self.show_key_dialog = false;
-                        ui.close_dialog("key");
+        let can_save = !self.key_value.trim().is_empty();
+        let input_theme = dialog_input_theme(ui.theme());
+        let button_theme = dialog_button_theme(ui.theme());
+        let mut save_requested = false;
+        let mut cancel_requested = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(20)
+            .gap(10)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.text(format!("设置「{channel_name}」的 API Key"))
+                    .font_semibold()
+                    .text_size(15)
+                    .text_color(TEXT);
+                ui.text("密钥只写入系统凭据管理器，不会写入 JSON、SQLite 或项目导出包。")
+                    .text_size(12)
+                    .text_color(SUBTEXT)
+                    .w_fill()
+                    .line_clamp(2);
+                ui.with_theme(input_theme, |ui| {
+                    if ui
+                        .text_input(&mut self.key_value)
+                        .placeholder("API Key")
+                        .autofocus()
+                        .w_fill()
+                        .submitted()
+                    {
+                        save_requested = true;
                     }
-                    Err(error) => self.key_notice = Some(error),
+                });
+                if let Some(note) = &self.key_notice {
+                    ui.text(note).text_size(12).text_color(GREEN);
                 }
+                ui.spacer();
+                ui.row().w_fill().justify_end().gap(10).children(|ui| {
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("取消").outline().w(84).clicked()
+                    }) {
+                        cancel_requested = true;
+                    }
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("保存密钥")
+                            .primary()
+                            .w(104)
+                            .disabled(!can_save)
+                            .clicked()
+                    }) {
+                        save_requested = true;
+                    }
+                });
+            });
+
+        if cancel_requested {
+            self.close_dialog_tree(key_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+        if save_requested && can_save {
+            match CredentialStore::set(&self.key_channel_id, &self.key_value) {
+                Ok(()) => {
+                    self.key_notice = None;
+                    self.settings_notice = Some(format!("已保存 {channel_name} 的 API Key"));
+                    self.close_dialog_tree(key_dialog_window_id());
+                    ui.close_window();
+                }
+                Err(error) => self.key_notice = Some(error),
             }
+        }
+    }
+
+    fn draw_category_form_window(&mut self, ui: &mut Ui<'_>) {
+        if !self.category_form_open {
+            ui.close_window();
+            return;
+        }
+        let editing = self.category_edit_target.is_some();
+        ui.set_title(if editing {
+            "编辑分类"
+        } else {
+            "添加分类"
         });
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(category_form_window_id());
+            ui.close_window();
+            return;
+        }
+        let can_submit = !self.category_input.trim().is_empty();
+        let input_theme = dialog_input_theme(ui.theme());
+        let button_theme = dialog_button_theme(ui.theme());
+        let mut submit = false;
+        let mut cancel = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(20)
+            .gap(10)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.text("分类名称").text_size(13).text_color(TEXT);
+                ui.with_theme(input_theme, |ui| {
+                    if ui
+                        .text_input(&mut self.category_input)
+                        .placeholder("输入分类名称")
+                        .autofocus()
+                        .w_fill()
+                        .submitted()
+                    {
+                        submit = true;
+                    }
+                });
+                if let Some(error) = self.category_error.clone() {
+                    ui.text(error).text_size(12).text_color(WARNING_COLOR);
+                }
+                ui.spacer();
+                ui.row().w_fill().justify_end().gap(10).children(|ui| {
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("取消").outline().w(84).clicked()
+                    }) {
+                        cancel = true;
+                    }
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button(if editing { "保存" } else { "添加" })
+                            .icon(IconName::Check)
+                            .primary()
+                            .w(96)
+                            .disabled(!can_submit)
+                            .clicked()
+                    }) {
+                        submit = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.close_dialog_tree(category_form_window_id());
+            ui.close_window();
+            return;
+        }
+        if submit && can_submit {
+            self.submit_category_form();
+            if !self.category_form_open {
+                self.close_dialog_tree(category_form_window_id());
+                ui.close_window();
+            }
+        }
+    }
+
+    fn draw_confirm_delete_window(&mut self, ui: &mut Ui<'_>) {
+        ui.set_title("确认删除");
+        let Some((title, message)) = self.confirm_delete_details() else {
+            self.close_dialog_tree(confirm_dialog_window_id());
+            ui.close_window();
+            return;
+        };
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(confirm_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+
+        let button_theme = dialog_button_theme(ui.theme());
+        let mut confirm = false;
+        let mut cancel = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(20)
+            .gap(12)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.row().w_fill().gap(12).items_center().children(|ui| {
+                    ui.icon(IconName::Warning)
+                        .size(24)
+                        .text_color(WARNING_COLOR);
+                    ui.text(&title)
+                        .font_semibold()
+                        .text_size(15)
+                        .text_color(TEXT)
+                        .line_clamp(2)
+                        .w_fill();
+                });
+                ui.text(&message)
+                    .text_size(13)
+                    .text_color(SUBTEXT)
+                    .w_fill()
+                    .line_clamp(3);
+                ui.spacer();
+                ui.row().w_fill().justify_end().gap(10).children(|ui| {
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("取消").outline().w(88).clicked()
+                    }) {
+                        cancel = true;
+                    }
+                    if ui.with_theme(button_theme, |ui| {
+                        ui.button("确认删除")
+                            .icon(IconName::Trash)
+                            .danger()
+                            .w(116)
+                            .clicked()
+                    }) {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if cancel {
+            self.close_dialog_tree(confirm_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+        if confirm || ui.key_pressed(Key::Enter) {
+            self.perform_pending_delete();
+            self.close_dialog_tree(confirm_dialog_window_id());
+            ui.close_window();
+        }
     }
 
     fn backup_library(&mut self) {
@@ -7199,209 +10002,148 @@ impl Workbench {
                 let state = self.store.state.clone();
                 self.prompt = state.last_prompt;
                 self.model = state.last_model;
-                self.size = state.last_size;
+                self.aspect_ratio = state.last_aspect_ratio;
+                self.resolution = state.last_resolution;
+                self.custom_ratio_w = state.last_custom_ratio_w;
+                self.custom_ratio_h = state.last_custom_ratio_h;
                 self.quantity = state.last_quantity;
+                self.normalize_resolution_for_channel();
+                self.refresh_size();
+                self.save();
                 self.settings_notice = Some(format!("已恢复 {}", path.display()));
             }
             Err(error) => self.settings_notice = Some(error),
         }
     }
 
-    fn import_latest_project(&mut self) {
-        let export_root = self.store.root.join("exports");
-        let mut exports = Vec::new();
-        if let Ok(entries) = fs::read_dir(&export_root) {
-            for entry in entries.filter_map(Result::ok) {
-                let path = entry.path();
-                if path.is_dir() {
-                    let manifest = path.join("project.json");
-                    if manifest.is_file() {
-                        exports.push(manifest);
-                    }
-                } else if path
-                    .extension()
-                    .is_some_and(|extension| extension == "json")
-                {
-                    exports.push(path);
-                }
-            }
-        }
-        exports.sort();
-        let Some(path) = exports.pop() else {
-            self.generated_notice = Some("没有找到可导入的项目包".into());
+    fn draw_template_editor_window(&mut self, ui: &mut Ui<'_>) {
+        if !self.show_prompt_editor {
+            ui.close_window();
             return;
-        };
-        let Ok(bytes) = fs::read(&path) else {
-            self.generated_notice = Some("无法读取项目包".into());
-            return;
-        };
-        let Ok(project) = serde_json::from_slice::<ProjectExport>(&bytes) else {
-            self.generated_notice = Some("项目包格式无效".into());
-            return;
-        };
-        self.prompt = project.prompt;
-        self.model = project.model;
-        self.size = project.size;
-        self.quantity = project.quantity;
-        self.channel = project.channel;
-        if !project.aspect_ratio.is_empty() {
-            self.aspect_ratio = project.aspect_ratio;
         }
-        if !project.resolution.is_empty() {
-            self.resolution = project.resolution;
-        }
-        if !project.quality.is_empty() {
-            self.quality = project.quality;
-        }
-        if !project.output_format.is_empty() {
-            self.output_format = project.output_format;
-        }
-        if !project.custom_width.is_empty() {
-            self.custom_width = project.custom_width;
-        }
-        if !project.custom_height.is_empty() {
-            self.custom_height = project.custom_height;
-        }
-        if !project.custom_quantity.is_empty() {
-            self.custom_quantity = project.custom_quantity;
-        }
-        let project_dir = path.parent().unwrap_or(export_root.as_path());
-        let import_id = Uuid::new_v4().simple().to_string();
-        let mut imported_assets = Vec::new();
-        let mut import_index_map = vec![None; project.assets.len()];
-        for (index, relative_path) in project.assets.iter().enumerate() {
-            let relative = PathBuf::from(relative_path);
-            let source = if relative.is_absolute() {
-                relative
-            } else if relative
-                .components()
-                .any(|component| matches!(component, Component::ParentDir))
-            {
-                continue;
-            } else {
-                project_dir.join(relative)
-            };
-            if !source.is_file() {
-                continue;
-            }
-            let extension = source
-                .extension()
-                .and_then(|value| value.to_str())
-                .unwrap_or("png");
-            let destination = self
-                .store
-                .root
-                .join("assets")
-                .join(format!("import-{import_id}-{index}.{extension}"));
-            if fs::copy(&source, &destination).is_ok() {
-                import_index_map[index] = Some(imported_assets.len());
-                imported_assets.push(destination);
-            }
-        }
-        let imported_base = self.local_assets.len();
-        let imported_reference = project
-            .reference_asset
-            .as_ref()
-            .and_then(|asset| project.assets.iter().position(|item| item == asset))
-            .and_then(|index| import_index_map.get(index).and_then(|value| *value))
-            .and_then(|index| imported_assets.get(index).cloned());
-        let mut imported_scene = project.canvas_scene;
-        for node in &mut imported_scene.nodes {
-            node.asset_index = import_index_map
-                .get(node.asset_index)
-                .and_then(|index| *index)
-                .map(|index| imported_base + index)
-                .unwrap_or_default();
-        }
-        self.local_assets.extend(imported_assets);
-        self.canvas_scene = imported_scene;
-        self.canvas_scene.normalize_selection();
-        self.canvas_zoom = self.canvas_scene.zoom;
-        self.canvas_pan = (self.canvas_scene.pan_x, self.canvas_scene.pan_y);
-        if let Some(path) = imported_reference
-            && self.set_reference_path(path).is_ok()
-        {
-            if !project.reference_name.is_empty() {
-                self.reference_name = project.reference_name;
-            }
-            self.save();
-        }
-        let imported_reference_paths = project
-            .reference_assets
+        let mut category_choices: Vec<(String, String)> = self
+            .store
+            .state
+            .prompt_categories
             .iter()
-            .filter_map(|asset| project.assets.iter().position(|item| item == asset))
-            .filter_map(|index| import_index_map.get(index).and_then(|value| *value))
-            .filter_map(|index| self.local_assets.get(imported_base + index).cloned())
-            .collect::<Vec<_>>();
-        for path in imported_reference_paths {
-            let _ = self.set_reference_path(path);
+            .map(|c| (c.clone(), c.clone()))
+            .collect();
+        if !category_choices
+            .iter()
+            .any(|(value, _)| value == &self.template_category)
+            && !self.template_category.is_empty()
+        {
+            category_choices.push((
+                self.template_category.clone(),
+                self.template_category.clone(),
+            ));
         }
-        self.sync_canvas_scene();
-        self.save();
-        self.page = Page::Canvas;
-        self.generated_notice = Some(format!(
-            "最近项目已导入，恢复 {} 个画布节点和 {} 个资源",
-            self.canvas_scene.nodes.len(),
-            self.local_assets.len().saturating_sub(imported_base)
-        ));
-    }
+        let editing = self.editing_template.is_some();
+        ui.set_title(if editing {
+            "编辑模板"
+        } else {
+            "新建模板"
+        });
+        let can_save =
+            !self.template_name.trim().is_empty() && !self.template_prompt.trim().is_empty();
 
-    fn draw_prompt_editor(&mut self, ui: &mut Ui<'_>) {
-        ui.text_input(&mut self.template_name)
-            .placeholder("模板名称")
-            .w_fill();
-        ui.textarea(&mut self.template_prompt).multiline(5).w_fill();
-        ui.row().w_fill().gap(8).children(|ui| {
-            ui.select(
-                &mut self.template_category,
-                &[
-                    ("场景改图".to_string(), "场景改图"),
-                    ("风格模板".to_string(), "风格模板"),
-                    ("构图模板".to_string(), "构图模板"),
-                ],
-            )
-            .w_fill();
-            ui.select(
-                &mut self.template_model,
-                &[
-                    ("GPT Image".to_string(), "GPT Image"),
-                    ("Gemini".to_string(), "Gemini"),
-                    ("Grok Imagine".to_string(), "Grok Imagine"),
-                ],
-            )
-            .w_fill();
-        });
-        ui.select(
-            &mut self.template_size,
-            &[
-                ("1536 × 1024".to_string(), "1536 × 1024"),
-                ("1024 × 1024".to_string(), "1024 × 1024"),
-                ("1024 × 1536".to_string(), "1024 × 1536"),
-            ],
-        )
-        .w_fill();
-        ui.checkbox(&mut self.template_favorite, "加入收藏");
-        ui.text(format!(
-            "变量 {}",
-            Self::template_variables(&self.template_prompt)
-                .iter()
-                .map(|item| format!("{{{item}}}"))
-                .collect::<Vec<_>>()
-                .join(" · ")
-        ))
-        .text_sm()
-        .text_color(ACCENT);
-        ui.row().gap(8).children(|ui| {
-            if ui.button("取消").outline().clicked() {
-                self.show_prompt_editor = false;
-                self.editing_template = None;
-                ui.close_dialog("prompt-editor");
-            }
-            if ui.button("保存模板").primary().clicked() {
-                self.save_template_editor();
-                ui.close_dialog("prompt-editor");
-            }
-        });
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(template_editor_window_id());
+            ui.close_window();
+            return;
+        }
+
+        let input_theme = dialog_input_theme(ui.theme());
+        let button_theme = dialog_button_theme(ui.theme());
+        let mut close_requested = false;
+        let mut save_requested = false;
+        let mut open_category = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .gap(0)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.column().w_fill().h_fill().p(22).gap(14).children(|ui| {
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text("标题").text_size(13).text_color(TEXT);
+                        ui.with_theme(input_theme, |ui| {
+                            ui.text_input(&mut self.template_name)
+                                .placeholder("请输入模板标题")
+                                .autofocus()
+                                .w_fill();
+                        });
+                    });
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.row().w_fill().items_center().children(|ui| {
+                            ui.text("分类").text_size(13).text_color(TEXT);
+                            ui.spacer();
+                            if ui.with_theme(button_theme, |ui| {
+                                ui.button("新建分类")
+                                    .icon(IconName::Plus)
+                                    .outline()
+                                    .small()
+                                    .clicked()
+                            }) {
+                                open_category = true;
+                            }
+                        });
+                        ui.with_theme(input_theme, |ui| {
+                            ui.select(&mut self.template_category, &category_choices)
+                                .w_fill();
+                        });
+                    });
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text("内容").text_size(13).text_color(TEXT);
+                        ui.with_theme(input_theme, |ui| {
+                            ui.textarea(&mut self.template_prompt)
+                                .placeholder("请输入提示词内容")
+                                .multiline(6)
+                                .w_fill();
+                        });
+                    });
+                });
+                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.row()
+                    .w_fill()
+                    .h(64)
+                    .px(22)
+                    .items_center()
+                    .justify_end()
+                    .gap(10)
+                    .bg(SURFACE)
+                    .children(|ui| {
+                        if ui.with_theme(button_theme, |ui| {
+                            ui.button("取消").outline().w(84).clicked()
+                        }) {
+                            close_requested = true;
+                        }
+                        if ui.with_theme(button_theme, |ui| {
+                            ui.button("保存模板")
+                                .icon(IconName::Check)
+                                .primary()
+                                .w(128)
+                                .disabled(!can_save)
+                                .clicked()
+                        }) {
+                            save_requested = true;
+                        }
+                    });
+            });
+
+        if open_category {
+            self.open_category_form_from(None, template_editor_window_id());
+        }
+        if close_requested {
+            self.close_dialog_tree(template_editor_window_id());
+            ui.close_window();
+            return;
+        }
+        if save_requested && self.save_template_editor() {
+            self.close_dialog_tree(template_editor_window_id());
+            ui.close_window();
+        }
     }
 
     fn export_project(&mut self) {
@@ -7438,8 +10180,8 @@ impl Workbench {
                 .unwrap_or_default();
         }
         let reference_asset = self
-            .reference_path
-            .as_ref()
+            .reference_paths
+            .first()
             .and_then(|path| self.local_assets.iter().position(|item| item == path))
             .and_then(|index| index_map.get(index).and_then(|value| *value))
             .and_then(|index| exported_assets.get(index).cloned());
@@ -7462,13 +10204,13 @@ impl Workbench {
             resolution: self.resolution.clone(),
             quality: self.quality.clone(),
             output_format: self.output_format.clone(),
-            custom_width: self.custom_width.clone(),
-            custom_height: self.custom_height.clone(),
+            custom_ratio_w: self.custom_ratio_w.clone(),
+            custom_ratio_h: self.custom_ratio_h.clone(),
             custom_quantity: self.custom_quantity.clone(),
             canvas_scene,
             assets: exported_assets,
             reference_asset,
-            reference_name: self.reference_name.clone(),
+            reference_name: self.reference_names.first().cloned().unwrap_or_default(),
             reference_assets,
         };
         let file = project_dir.join("project.json");
@@ -7489,27 +10231,412 @@ impl Workbench {
         }
     }
 
-    fn flush_prompt_save(&mut self, ui: &mut Ui<'_>) {
-        if !self.prompt_save_pending {
-            return;
-        }
-        let now = Instant::now();
-        let due = self
-            .last_prompt_persist
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500));
-        if due {
-            self.save();
+    /// 弹窗的直接父窗口（唯一事实来源）：决定 .parent 归属、叠放位置、层级可见性与关闭级联。
+    /// `None` 表示独立顶层窗口；`Some(Window::MAIN)` 表示主窗口下的从属弹窗；其余为多层叠放的子弹窗。
+    fn dialog_parent(&self, id: cpui::Window) -> Option<cpui::Window> {
+        if id == cpui::Window::MAIN
+            || id == settings_window_id()
+            || id == redraw_window_id()
+            || id == preview_window_id()
+        {
+            None
+        } else if id == template_editor_window_id() {
+            Some(self.template_editor_parent)
+        } else if id == category_form_window_id() {
+            Some(self.category_form_parent)
+        } else if id == confirm_dialog_window_id() {
+            Some(self.confirm_parent)
+        } else if id == key_dialog_window_id() {
+            Some(settings_window_id())
         } else {
-            ui.request_repaint_after(Duration::from_millis(100));
+            Some(cpui::Window::MAIN)
         }
     }
-}
 
-impl App for Workbench {
-    fn ui(&mut self, ui: &mut Ui<'_>) {
-        if ui.window() != cpui::Window::MAIN {
+    fn window_should_be_open(&self, id: cpui::Window) -> bool {
+        let own_open = if id == settings_window_id() {
+            self.show_settings
+        } else if id == redraw_window_id() {
+            self.show_local_redraw
+        } else if id == project_form_window_id() {
+            self.show_project_form
+        } else if id == template_editor_window_id() {
+            self.show_prompt_editor
+        } else if id == template_picker_window_id() {
+            self.show_template
+        } else if id == category_form_window_id() {
+            self.category_form_open
+        } else if id == key_dialog_window_id() {
+            self.show_key_dialog
+        } else if id == confirm_dialog_window_id() {
+            self.pending_delete.is_some()
+        } else if id == preview_window_id() {
+            self.preview_item.is_some()
+        } else if id == canvas_ai_window_id() {
+            self.show_canvas_ai
+        } else {
+            false
+        };
+        if !own_open {
+            return false;
+        }
+        // 多层共存：父弹窗关闭时，叠放在它上方的子弹窗一并视为关闭，绝不单独重开成孤儿窗口。
+        match self.dialog_parent(id) {
+            Some(parent) if parent != id && parent != cpui::Window::MAIN => {
+                self.window_should_be_open(parent)
+            }
+            _ => true,
+        }
+    }
+
+    fn window_options(&self, id: cpui::Window) -> Options {
+        let options = if id == settings_window_id() {
+            settings_window_options()
+        } else if id == redraw_window_id() {
+            // 独立顶层窗口：macOS 原生标题栏红绿灯可最小化/全屏/关闭，Windows/Linux 原生标题栏。
+            Options::new("局部重绘")
+                .size(1240, 800)
+                .min_size(980, 640)
+                .resizable(true)
+                .centered()
+        } else if id == project_form_window_id() {
+            let create = self.project_form_mode == ProjectFormMode::Create;
+            Options::new(if create {
+                "新建项目"
+            } else {
+                "导入项目"
+            })
+            .size(580, if create { 360 } else { 310 })
+            .resizable(false)
+            .centered()
+        } else if id == template_editor_window_id() {
+            Options::new(if self.editing_template.is_some() {
+                "编辑模板"
+            } else {
+                "新建模板"
+            })
+            .size(560, 470)
+            .min_size(480, 440)
+            .resizable(true)
+            .centered()
+        } else if id == template_picker_window_id() {
+            Options::new("选择提示词模板")
+                .size(960, 640)
+                .min_size(760, 480)
+                .resizable(true)
+                .centered()
+        } else if id == category_form_window_id() {
+            Options::new(if self.category_edit_target.is_some() {
+                "编辑分类"
+            } else {
+                "添加分类"
+            })
+            .size(420, 205)
+            .resizable(false)
+            .centered()
+        } else if id == key_dialog_window_id() {
+            Options::new("设置 API Key")
+                .size(460, 250)
+                .resizable(false)
+                .centered()
+        } else if id == confirm_dialog_window_id() {
+            Options::new("确认删除")
+                .size(450, 205)
+                .resizable(false)
+                .centered()
+        } else if id == preview_window_id() {
+            Options::new("原图预览")
+                .size(1080, 800)
+                .min_size(520, 380)
+                .resizable(true)
+                .centered()
+        } else if id == canvas_ai_window_id() {
+            Options::new(self.canvas_ai.label())
+                .size(480, 380)
+                .resizable(false)
+                .centered()
+        } else {
+            Options::new("窗口").size(480, 320).centered()
+        };
+
+        let options = match self.dialog_parent(id) {
+            Some(parent) if parent != id => options.parent(parent),
+            _ => options,
+        };
+
+        // 子窗口叠放在其他弹窗上时采用相对父窗口左上角的错位层叠（而非正中心对齐遮挡），
+        // 让每一层的原生标题栏与关键列表区域都保持可见可点；并限制在当前显示器工作区内。
+        if let Some(parent) = self.dialog_parent(id)
+            && parent != cpui::Window::MAIN
+            && parent != id
+            && let Some((_, (px, py), _)) = self
+                .window_geometry
+                .iter()
+                .find(|(window, _, _)| *window == parent)
+        {
+            let (offset_x, offset_y) =
+                if id == template_editor_window_id() && parent == template_picker_window_id() {
+                    // 选择模板(960宽)左侧分类栏 220 宽完全露出，顶部「新建模板」按钮与右侧列表边缘同时可见。
+                    (236.0, 52.0)
+                } else {
+                    (48.0, 56.0)
+                };
+            let mut x = px + offset_x;
+            let mut y = py + offset_y;
+            if let Some((ax, ay, aw, ah)) = self.work_area {
+                let (win_w, win_h) = options.size;
+                let min_x = ax + 8.0;
+                let min_y = ay + 8.0;
+                let max_x = (ax + aw - win_w - 8.0).max(min_x);
+                let max_y = (ay + ah - win_h - 8.0).max(min_y);
+                x = x.clamp(min_x, max_x);
+                y = y.clamp(min_y, max_y);
+            }
+            return options.position(x, y);
+        }
+        options
+    }
+
+    fn reset_dialog_state(&mut self, id: cpui::Window) {
+        if id == settings_window_id() {
+            self.show_settings = false;
+        } else if id == redraw_window_id() {
+            self.show_local_redraw = false;
+            self.local_redraw_drawing = false;
+        } else if id == project_form_window_id() {
+            self.show_project_form = false;
+            self.project_form_error = None;
+        } else if id == template_editor_window_id() {
+            self.show_prompt_editor = false;
+            self.editing_template = None;
+        } else if id == template_picker_window_id() {
+            self.show_template = false;
+        } else if id == category_form_window_id() {
+            self.category_form_open = false;
+            self.category_edit_target = None;
+            self.category_input.clear();
+            self.category_error = None;
+        } else if id == key_dialog_window_id() {
+            self.show_key_dialog = false;
+            self.key_notice = None;
+        } else if id == confirm_dialog_window_id() {
+            self.pending_delete = None;
+        } else if id == preview_window_id() {
+            self.preview_item = None;
+        } else if id == canvas_ai_window_id() {
+            self.show_canvas_ai = false;
+        }
+    }
+
+    /// 关闭指定弹窗及其所有子层弹窗的内部状态。
+    /// CPUI 的 `ui.close_window()` 会级联销毁 `.parent` 子窗口但不逐个回调 `close_requested`，
+    /// 因此内部主动关窗时必须同步清掉子层布尔状态，防止子窗口被状态同步重新打开。
+    fn close_dialog_tree(&mut self, id: cpui::Window) {
+        let mut to_close = vec![id];
+        let mut index = 0;
+        while index < to_close.len() {
+            let parent = to_close[index];
+            for child in secondary_window_ids() {
+                if self.dialog_parent(child) == Some(parent) && !to_close.contains(&child) {
+                    to_close.push(child);
+                }
+            }
+            index += 1;
+        }
+        for window in &to_close {
+            self.reset_dialog_state(*window);
+        }
+        self.raise_windows.retain(|w| !to_close.contains(w));
+    }
+
+    fn record_window_geometry(&mut self, ui: &Ui<'_>) {
+        let id = ui.window();
+        let size = ui.window_size();
+        if let Some(pos) = ui.window_position() {
+            if let Some(entry) = self
+                .window_geometry
+                .iter_mut()
+                .find(|(window, _, _)| *window == id)
+            {
+                entry.1 = pos;
+                entry.2 = size;
+            } else {
+                self.window_geometry.push((id, pos, size));
+            }
+        }
+        if let Some(area) = ui.window_monitor().map(|monitor| monitor.work_area) {
+            self.work_area = Some((area.x, area.y, area.w, area.h));
+        }
+    }
+
+    fn close_all_dialog_states(&mut self) {
+        self.show_settings = false;
+        self.show_key_dialog = false;
+        self.show_local_redraw = false;
+        self.local_redraw_drawing = false;
+        self.show_project_form = false;
+        self.project_form_error = None;
+        self.show_prompt_editor = false;
+        self.editing_template = None;
+        self.show_template = false;
+        self.category_form_open = false;
+        self.category_edit_target = None;
+        self.category_input.clear();
+        self.category_error = None;
+        self.show_canvas_ai = false;
+        self.pending_delete = None;
+        self.preview_item = None;
+        self.raise_windows.clear();
+    }
+
+    fn draw_preview_window(&mut self, ui: &mut Ui<'_>) {
+        let Some((bitmap, caption)) = self.preview_item.clone() else {
+            ui.close_window();
+            return;
+        };
+        let (bw, bh) = bitmap.size();
+        ui.set_title(format_args!("{caption} · 原图预览"));
+        if ui.key_pressed(Key::Escape) {
+            self.preview_item = None;
+            ui.close_window();
             return;
         }
+        let (win_w, win_h) = ui.window_size();
+        let max_w = (win_w - 40.0).max(160.0);
+        let max_h = (win_h - 92.0).max(120.0);
+        let (dw, dh) = fit_image_size(&bitmap, max_w, max_h);
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(20)
+            .gap(10)
+            .bg(BG)
+            .children(|ui| {
+                ui.row().w_fill().items_center().gap(12).children(|ui| {
+                    ui.text(&caption)
+                        .font_semibold()
+                        .text_size(14)
+                        .text_color(TEXT)
+                        .line_clamp(1)
+                        .w_fill();
+                    ui.text(format!("{bw} × {bh}"))
+                        .text_size(12)
+                        .text_color(SUBTEXT);
+                });
+                ui.row()
+                    .w_fill()
+                    .h_fill()
+                    .justify_center()
+                    .items_center()
+                    .bg(Color::hex(0x0E0F12))
+                    .rounded(8)
+                    .children(|ui| {
+                        ui.image(&bitmap).size(dw, dh).alt(&caption);
+                    });
+            });
+    }
+
+    fn reconcile_windows(&mut self, open_windows: &[cpui::Window]) -> WindowReconcilePlan {
+        let mut plan = WindowReconcilePlan::default();
+        if !open_windows.contains(&cpui::Window::MAIN) {
+            // 主窗口关闭时一并关闭所有原生弹窗窗口并退出应用，避免残留孤儿窗口。
+            self.close_all_dialog_states();
+            for window in open_windows {
+                if *window != cpui::Window::MAIN {
+                    plan.close.push(*window);
+                }
+            }
+            plan.quit = true;
+            return plan;
+        }
+        // 父窗口不在时其子层弹窗也不应独立存在（框架级联销毁不回调 close_requested），
+        // 统一清掉状态，避免 reconcile 把失去父窗口的子弹窗重开成孤儿窗口。
+        for window in secondary_window_ids() {
+            if !self.window_should_be_open(window) {
+                self.reset_dialog_state(window);
+            }
+        }
+        for window in secondary_window_ids() {
+            let should_open = self.window_should_be_open(window);
+            let is_open = open_windows.contains(&window);
+            if should_open && !is_open {
+                plan.open.push((window, self.window_options(window)));
+            } else if !should_open && is_open {
+                plan.close.push(window);
+            }
+        }
+        for window in std::mem::take(&mut self.raise_windows) {
+            if self.window_should_be_open(window) && !plan.open.iter().any(|(id, _)| *id == window)
+            {
+                plan.open.push((window, self.window_options(window)));
+            }
+        }
+        plan
+    }
+
+    fn draw_secondary_window_for(&mut self, id: cpui::Window, ui: &mut Ui<'_>) {
+        self.record_window_geometry(ui);
+        if id != settings_window_id() && ui.shortcut_pressed(Shortcut::command(',')) {
+            self.show_settings = true;
+            self.raise_windows.push(settings_window_id());
+        }
+        if !self.window_should_be_open(id) {
+            self.close_dialog_tree(id);
+            ui.close_window();
+            return;
+        }
+        if id == settings_window_id() {
+            self.draw_settings_window(ui);
+        } else if id == redraw_window_id() {
+            self.draw_local_redraw_window(ui);
+        } else if id == project_form_window_id() {
+            self.draw_project_form_window(ui);
+        } else if id == template_editor_window_id() {
+            self.draw_template_editor_window(ui);
+        } else if id == template_picker_window_id() {
+            self.draw_template_picker_window(ui);
+        } else if id == category_form_window_id() {
+            self.draw_category_form_window(ui);
+        } else if id == key_dialog_window_id() {
+            self.draw_key_dialog_window(ui);
+        } else if id == confirm_dialog_window_id() {
+            self.draw_confirm_delete_window(ui);
+        } else if id == preview_window_id() {
+            self.draw_preview_window(ui);
+        } else if id == canvas_ai_window_id() {
+            self.draw_canvas_ai_window(ui);
+        } else {
+            ui.close_window();
+        }
+    }
+
+    /// 在每次窗口 ui 帧末尾用 `ui.open_window` 同步窗口打开与前置请求。
+    /// CPUI 0.2.0 的 runner 在普通点击帧后不会调用 `App::update`，但会立即执行当前帧的
+    /// `ui.open_window` 请求；`ui.is_window_open` 则始终保持最新已打开窗口集合，避免重复抢焦点。
+    fn sync_windows(&mut self, ui: &mut Ui<'_>) {
+        let mut to_open: Vec<cpui::Window> = Vec::new();
+        for window in std::mem::take(&mut self.raise_windows) {
+            if self.window_should_be_open(window) && !to_open.contains(&window) {
+                to_open.push(window);
+            }
+        }
+        for window in secondary_window_ids() {
+            if self.window_should_be_open(window)
+                && !ui.is_window_open(window)
+                && !to_open.contains(&window)
+            {
+                to_open.push(window);
+            }
+        }
+        for window in to_open {
+            let options = self.window_options(window);
+            ui.open_window(window, options);
+        }
+    }
+
+    fn draw_main_window(&mut self, ui: &mut Ui<'_>) {
+        self.record_window_geometry(ui);
         let reference_selection = ui
             .file_dialog_result("reference-images")
             .or_else(|| ui.file_dialog_result("reference-image"))
@@ -7538,136 +10665,82 @@ impl App for Workbench {
             ui.toast(note).key("canvas-generation");
         }
         self.poll_connection();
-        self.flush_prompt_save(ui);
-        if self.page != Page::Canvas {
-            self.draw_topbar(ui);
+        self.poll_updates(ui);
+        if ui.shortcut_pressed(Shortcut::command(',')) {
+            self.open_settings_window(ui);
         }
+        self.flush_prompt_save(ui);
+        self.draw_topbar(ui);
         ui.column()
             .w_fill()
             .h(Sizing::FILL)
             .children(|ui| match self.page {
                 Page::Studio => self.draw_studio(ui),
+                Page::Projects => self.draw_projects(ui),
                 Page::Canvas => self.draw_canvas(ui),
                 Page::History => self.draw_history(ui),
                 Page::Prompts => self.draw_prompts(ui),
             });
-        if self.show_settings
-            && ui.key_pressed(Key::Escape)
-            && !ui.is_dialog_open("template")
-            && !ui.is_dialog_open("key")
-            && !ui.is_dialog_open("prompt-editor")
-        {
-            self.show_settings = false;
-        }
-        if self.show_settings {
-            let scrim = ui
-                .overlay(Place::Fill)
-                .bg(Color::hex(0x000000).alpha(0.5))
-                .children(|ui| ui.custom_area(98, Sizing::FILL, Sizing::FILL).response());
-            if scrim.clicked() {
-                self.show_settings = false;
-            }
-            ui.overlay(Place::Center)
-                .size(880, 620)
-                .bg(BG)
-                .border(1, Color::hex(0xFFFFFF).alpha(0.08))
-                .rounded(12)
-                .shadow_lg()
-                .overflow_hidden()
-                .children(|ui| self.draw_settings(ui));
-        }
-        if self.preview_item.is_some()
-            && ui.key_pressed(Key::Escape)
-            && !ui.is_dialog_open("template")
-            && !ui.is_dialog_open("key")
-            && !ui.is_dialog_open("prompt-editor")
-        {
-            self.preview_item = None;
-        }
-        if let Some((bitmap, caption)) = self.preview_item.clone() {
-            let scrim = ui
-                .overlay(Place::Fill)
-                .bg(Color::hex(0x000000).alpha(0.78))
-                .children(|ui| ui.custom_area(96, Sizing::FILL, Sizing::FILL).response());
-            if scrim.clicked() {
-                self.preview_item = None;
-            }
-            let (win_w, win_h) = ui.window_size();
-            let max_w = (win_w - 180.0).max(360.0);
-            let max_h = (win_h - 220.0).max(240.0);
-            let (dw, dh) = fit_image_size(&bitmap, max_w, max_h);
-            ui.overlay(Place::Center)
-                .w(dw + 40.0)
-                .h(dh + 104.0)
-                .bg(SURFACE)
-                .border(1, BORDER)
-                .rounded(14)
-                .shadow_lg()
-                .children(|ui| {
-                    ui.column().w_fill().h_fill().p(20).gap(12).children(|ui| {
-                        ui.row().w_fill().items_center().gap(12).children(|ui| {
-                            ui.column().w_fill().children(|ui| {
-                                ui.text(&caption)
-                                    .font_semibold()
-                                    .text_size(14)
-                                    .text_color(TEXT)
-                                    .line_clamp(1)
-                                    .w_fill();
-                            });
-                            let mut close_theme = ui.theme();
-                            close_theme.foreground = SUBTEXT;
-                            close_theme.muted = PANEL;
-                            close_theme.radius = 6.0;
-                            if ui.with_theme(close_theme, |ui| {
-                                ui.button("关闭预览")
-                                    .icon(IconName::Close)
-                                    .icon_only()
-                                    .ghost()
-                                    .tooltip("关闭预览（Esc）")
-                                    .clicked()
-                            }) {
-                                self.preview_item = None;
-                            }
-                        });
-                        ui.row()
-                            .w_fill()
-                            .h(dh)
-                            .justify_center()
-                            .items_center()
-                            .bg(Color::hex(0x0E0F12))
-                            .rounded(8)
-                            .children(|ui| {
-                                ui.image(&bitmap).size(dw, dh);
-                            });
-                        ui.row().w_fill().justify_end().children(|ui| {
-                            ui.text("Esc 或点击外部关闭 · 本地原图")
-                                .text_size(12)
-                                .text_color(SUBTEXT);
-                        });
-                    });
-                });
-        }
-        if self.show_template && !ui.is_dialog_open("template") {
-            ui.open_dialog("template");
-        }
-        ui.dialog("template")
-            .title("提示词模板")
-            .children(|ui| self.draw_template_dialog(ui));
-        if self.show_key_dialog && !ui.is_dialog_open("key") {
-            ui.open_dialog("key");
-        }
-        ui.dialog("key")
-            .title("设置 API Key")
-            .children(|ui| self.draw_key_dialog(ui));
-        if self.show_prompt_editor && !ui.is_dialog_open("prompt-editor") {
-            ui.open_dialog("prompt-editor");
-        }
-        ui.dialog("prompt-editor")
-            .title("提示词模板")
-            .children(|ui| self.draw_prompt_editor(ui));
         if self.generated_notice.is_some() {
             ui.request_repaint_after(std::time::Duration::from_secs(3));
         }
+    }
+
+    fn flush_prompt_save(&mut self, ui: &mut Ui<'_>) {
+        if !self.prompt_save_pending {
+            return;
+        }
+        let now = Instant::now();
+        let due = self
+            .last_prompt_persist
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(500));
+        if due {
+            self.save();
+        } else {
+            ui.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+#[derive(Default)]
+struct WindowReconcilePlan {
+    open: Vec<(cpui::Window, Options)>,
+    close: Vec<cpui::Window>,
+    quit: bool,
+}
+
+impl App for Workbench {
+    fn update(&mut self, app: &mut cpui::AppControl<'_>) {
+        let plan = self.reconcile_windows(app.windows());
+        for (window, options) in plan.open {
+            app.open_window(window, options);
+        }
+        for window in plan.close {
+            app.close_window(window);
+        }
+        if plan.quit {
+            app.quit();
+        }
+    }
+
+    fn close_requested(&mut self, window: cpui::Window) -> bool {
+        // 原生红灯、系统标题栏关闭或 ⌘W 走这里：同步本窗口及子层弹窗状态，App::update 不会再重开。
+        if window == cpui::Window::MAIN {
+            self.close_all_dialog_states();
+        } else {
+            self.close_dialog_tree(window);
+        }
+        true
+    }
+
+    fn ui(&mut self, ui: &mut Ui<'_>) {
+        if ui.window() != cpui::Window::MAIN {
+            let id = ui.window();
+            self.draw_secondary_window_for(id, ui);
+        } else {
+            self.draw_main_window(ui);
+        }
+        self.sync_windows(ui);
     }
 }
 
@@ -7687,8 +10760,117 @@ fn main() -> Result<(), cpui::Error> {
         .icon(app_icon)
         .app_id("ai.lumen.workbench")
         .locale(cpui::Locale::zh_cn());
-    cpui::run(options, Workbench::new(app_data_dir()))
+    let workbench = Workbench::new(app_data_dir());
+    updates::start(workbench.auto_check_update);
+    let result = cpui::run(options, workbench);
+    if result.is_ok() {
+        updates::after_exit();
+    }
+    result
 }
 
 #[cfg(test)]
 mod canvas_tests;
+
+#[cfg(test)]
+mod update_ui_tests {
+    use super::*;
+
+    #[test]
+    fn update_ui_action_mapping_covers_states_and_delivery() {
+        let check = (UpdateUiAction::Check, true, "检查更新");
+        assert_eq!(update_ui_action(&updates::UpdateState::Idle, false), check);
+        assert_eq!(update_ui_action(&updates::UpdateState::Latest, true), check);
+        assert_eq!(
+            update_ui_action(&updates::UpdateState::Checking, true),
+            (UpdateUiAction::None, false, "正在检查…")
+        );
+        let found = updates::UpdateState::Found {
+            version: "0.2.0".into(),
+            notes: String::new(),
+        };
+        assert_eq!(
+            update_ui_action(&found, true),
+            (UpdateUiAction::Install, true, "立即更新")
+        );
+        assert_eq!(
+            update_ui_action(&found, false),
+            (UpdateUiAction::OpenPage, true, "前往下载")
+        );
+        let downloading = updates::UpdateState::Downloading {
+            version: "0.2.0".into(),
+            percent: 42,
+        };
+        assert_eq!(
+            update_ui_action(&downloading, true),
+            (UpdateUiAction::None, false, "正在下载")
+        );
+        let ready = updates::UpdateState::Ready {
+            version: "0.2.0".into(),
+        };
+        assert_eq!(
+            update_ui_action(&ready, true),
+            (UpdateUiAction::Restart, true, "重启并安装")
+        );
+        assert_eq!(
+            update_ui_action(&updates::UpdateState::Failed("x".into()), true).0,
+            UpdateUiAction::Check
+        );
+        assert_eq!(
+            update_ui_action(&updates::UpdateState::InstallFailed("x".into()), true).0,
+            UpdateUiAction::Install
+        );
+        assert_eq!(
+            update_ui_action(&updates::UpdateState::Off, false).0,
+            UpdateUiAction::OpenPage
+        );
+    }
+
+    #[test]
+    fn legacy_state_without_auto_check_defaults_to_enabled() {
+        let mut value = serde_json::to_value(AppState::default()).unwrap();
+        value.as_object_mut().unwrap().remove("auto_check_update");
+        let restored: AppState = serde_json::from_value(value).unwrap();
+        assert!(restored.auto_check_update);
+    }
+
+    #[test]
+    fn about_page_renders_software_update_card_in_offscreen_settings_window() {
+        let Ok(mut target) = cpui::Offscreen::new(940.0, 1500.0, 1.0) else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("lumen-update-ui-test-{}", Uuid::new_v4()));
+        let mut app = Workbench::new(dir.clone());
+        app.settings_section = "关于".into();
+        app.show_settings = true;
+        let win = settings_window_id();
+        let open_ids = [cpui::Window::MAIN, win];
+        let mut ctx = cpui::Context::new(Workbench::theme());
+        ctx.set_locale(cpui::Locale::zh_cn());
+        ctx.set_windows(win, &open_ids);
+        for step in 0..3u64 {
+            ctx.input.time = Some(std::time::Instant::now() + Duration::from_millis(step * 300));
+            let _ = ctx.frame(&mut target, &mut app);
+        }
+        let labels: Vec<String> = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .filter_map(|(_, node)| node.label())
+            .map(str::to_owned)
+            .collect();
+        let has_switch = ctx
+            .accessibility()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == cpui::accesskit::Role::Switch);
+        assert!(has_switch, "auto-check switch should be rendered");
+        assert!(labels.iter().any(|l| l == "前往下载"), "labels: {labels:?}");
+        assert!(labels.iter().any(|l| l == "发布页"), "labels: {labels:?}");
+        assert!(
+            labels.iter().any(|l| l == "关于"),
+            "sidebar labels: {labels:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

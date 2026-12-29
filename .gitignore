@@ -5,3 +5,10 @@
 
 .codebuddy
 .workbuddy
+
+# Update signing private keys must never be committed
+*.key
+*.p12
+*.pfx
+private-key*
+*update-private*

@@ -4,7 +4,7 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$CargoToml = Get-Content (Join-Path $Root "Cargo.toml") -Raw
+$CargoToml = (Get-Content (Join-Path $Root "Cargo.toml") -Raw) -replace "`r", ""
 $Version = [regex]::Match($CargoToml, '(?m)^version = "([^"]+)"$').Groups[1].Value
 if ([string]::IsNullOrWhiteSpace($Version)) { throw "Could not read package version from Cargo.toml" }
 
@@ -30,8 +30,10 @@ if (Test-Path (Join-Path $Root "LICENSE")) {
 Copy-Item (Join-Path $Root "README.md") (Join-Path $StageDir "README.md")
 
 # Build a 256x256 PNG and wrap it into a Windows .ico file.
-$Python = (Get-Command python, python3 -ErrorAction SilentlyContinue | Select-Object -First 1).Source
-if (-not $Python) { throw "python is required to generate Lumen.ico" }
+$PythonCmd = Get-Command python -ErrorAction SilentlyContinue
+if (-not $PythonCmd) { $PythonCmd = Get-Command python3 -ErrorAction SilentlyContinue }
+if (-not $PythonCmd) { throw "python is required to generate Lumen.ico" }
+$Python = $PythonCmd.Source
 $Png256 = Join-Path $WorkDir "logo-256.png"
 $LogoSrc = Join-Path $Root "assets\lumen-logo.png"
 $magick = Get-Command magick -ErrorAction SilentlyContinue
@@ -75,9 +77,7 @@ if (-not $Makensis) {
 }
 if ($Makensis) {
     $NsiScript = Join-Path $Root "scripts\installer\lumen.nsi"
-    $srcArg = $StageDir -replace '\\', '/'
-    $outArg = $SetupExe -replace '\\', '/'
-    & $Makensis "/DVERSION=$Version" "/DSRC_DIR=$srcArg" "/DOUT_FILE=$outArg" $NsiScript
+    & $Makensis "/DVERSION=$Version" "/DSRC_DIR=$StageDir" "/DOUT_FILE=$SetupExe" $NsiScript
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $SetupExe)) {
         throw "makensis failed to build $SetupExe (exit $LASTEXITCODE)"
     }

@@ -23,8 +23,8 @@ RequestExecutionLevel user
 ShowInstDetails show
 SetCompressor /SOLID lzma
 
-!define MUI_ICON "${SRC_DIR}/Lumen.ico"
-!define MUI_UNICON "${SRC_DIR}/Lumen.ico"
+!define MUI_ICON "${SRC_DIR}\Lumen.ico"
+!define MUI_UNICON "${SRC_DIR}\Lumen.ico"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME
@@ -48,11 +48,11 @@ Section "Install" SecMain
   SetOutPath "$INSTDIR"
   SetOverwrite on
 
-  File "${SRC_DIR}/Lumen.exe"
-  File "${SRC_DIR}/lumen-logo.png"
-  File "${SRC_DIR}/Lumen.ico"
-  File "${SRC_DIR}/LICENSE"
-  File "${SRC_DIR}/README.md"
+  File "${SRC_DIR}\Lumen.exe"
+  File "${SRC_DIR}\lumen-logo.png"
+  File "${SRC_DIR}\Lumen.ico"
+  File "${SRC_DIR}\LICENSE"
+  File "${SRC_DIR}\README.md"
 
   ; Installation marker read by src/updates/windows.rs (portable zip has no marker).
   FileOpen $0 "$INSTDIR\lumen-installation" w

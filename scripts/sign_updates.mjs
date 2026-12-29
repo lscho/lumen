@@ -64,7 +64,7 @@ export const feedUrlFor = (repo, os, arch) => `${channelBase(repo)}/appcast-${os
 
 export function cargoVersion(root = fileURLToPath(new URL("..", import.meta.url))) {
   const toml = readFileSync(join(root, "Cargo.toml"), "utf8");
-  const match = /^version = "([^"]+)"$/m.exec(toml);
+  const match = /^version = "([^"]+)"\r?$/m.exec(toml);
   if (!match) throw new Error("Could not read package version from Cargo.toml");
   return match[1];
 }

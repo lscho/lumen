@@ -5,7 +5,7 @@ set -euo pipefail
 
 target="${1:-x86_64-unknown-linux-gnu}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/Cargo.toml" | tr -d '\r' | head -1)"
 
 case "$target" in
   x86_64-unknown-linux-gnu) machine="x86_64"; deb_arch="amd64" ;;
@@ -32,7 +32,9 @@ trap 'rm -rf "$workdir"' EXIT
 appdir="$workdir/lumen.AppDir"
 mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
 install -m755 "$binary" "$appdir/usr/bin/lumen"
-install -m644 "$root/assets/lumen-logo.png" "$appdir/usr/share/icons/hicolor/256x256/apps/lumen.png"
+# linuxdeploy validates that icon pixel dimensions match the hicolor directory size (1024 logo must be resized).
+convert "$root/assets/lumen-logo.png" -resize 256x256 "$appdir/usr/share/icons/hicolor/256x256/apps/lumen.png"
+install -m644 "$appdir/usr/share/icons/hicolor/256x256/apps/lumen.png" "$appdir/lumen.png"
 install -m644 "$root/scripts/linux/lumen.desktop" "$appdir/usr/share/applications/lumen.desktop"
 if command -v desktop-file-validate >/dev/null; then
   desktop-file-validate "$appdir/usr/share/applications/lumen.desktop"

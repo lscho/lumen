@@ -6,7 +6,7 @@ set -euo pipefail
 
 target="${1:?Usage: package_macos.sh <target-triple>}"
 root="$(cd "$(dirname "$0")/.." && pwd)"
-version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/Cargo.toml" | head -1)"
+version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$root/Cargo.toml" | tr -d '\r' | head -1)"
 
 case "$target" in
   aarch64-apple-darwin) arch="arm64"; expected_arch="arm64" ;;
@@ -123,9 +123,14 @@ notarize_artifact() {
   echo "Submitting $label for notarization..."
   if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_ISSUER:-}" && -n "${APPLE_API_KEY_P8:-}" ]]; then
     local key_path="$workdir/AuthKey_${APPLE_API_KEY}.p8"
-    printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$key_path" 2>/dev/null \
-      || printf '%s' "$APPLE_API_KEY_P8" | base64 -D > "$key_path"
+    if printf '%s' "$APPLE_API_KEY_P8" | grep -q "BEGIN PRIVATE KEY"; then
+      printf '%s\n' "$APPLE_API_KEY_P8" > "$key_path"
+    else
+      printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$key_path" 2>/dev/null \
+        || printf '%s' "$APPLE_API_KEY_P8" | base64 -D > "$key_path"
+    fi
     chmod 600 "$key_path"
+    grep -q "PRIVATE KEY" "$key_path" || { echo "APPLE_API_KEY_P8 解码后不是有效的 .p8 私钥" >&2; return 1; }
     xcrun notarytool submit "$file" --key "$key_path" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" --wait
   elif [[ -n "${APPLE_ID:-}" && -n "${APPLE_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
     xcrun notarytool submit "$file" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait

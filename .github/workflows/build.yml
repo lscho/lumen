@@ -87,7 +87,7 @@ jobs:
           RETRY_TAG: ${{ inputs.retry_tag }}
         run: |
           set -euo pipefail
-          CARGO_VERSION="$(node -e 'const m=/^version = "([^"]+)"$/m.exec(require("fs").readFileSync("Cargo.toml","utf8")); if(!m) process.exit(1); process.stdout.write(m[1]);')"
+          CARGO_VERSION="$(node -e 'const m=/^version = "([^"]+)"\r?$/m.exec(require("fs").readFileSync("Cargo.toml","utf8")); if(!m) process.exit(1); process.stdout.write(m[1]);')"
           VERSION="$CARGO_VERSION"
           RELEASE_TAG=""
           IS_RELEASE="false"
@@ -123,7 +123,7 @@ jobs:
             fi
             git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
             SOURCE_SHA="$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")"
-            TAG_CARGO_VERSION="$(git show "$SOURCE_SHA:Cargo.toml" | sed -n 's/^version = "\([^"]*\)"$/\1/p' | head -1)"
+            TAG_CARGO_VERSION="$(git show "$SOURCE_SHA:Cargo.toml" | tr -d '\r' | sed -n 's/^version = "\([^"]*\)"$/\1/p' | head -1)"
             if "v$TAG_CARGO_VERSION" != "$RELEASE_TAG"; then
               echo "::error::标签 $RELEASE_TAG 对应提交中的 Cargo.toml 版本 ($TAG_CARGO_VERSION) 与标签不一致。"
               exit 1
@@ -212,7 +212,7 @@ jobs:
           security unlock-keychain -p "$KP" "$KEYCHAIN"
           printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/lumen-cert.p12" 2>/dev/null \
             || printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$RUNNER_TEMP/lumen-cert.p12"
-          security import "$RUNNER_TEMP/lumen-cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12
+          security import "$RUNNER_TEMP/lumen-cert.p12" -k "$KEYCHAIN" -P "$APPLE_CERTIFICATE_PASSWORD" -A -f pkcs12
           rm -f "$RUNNER_TEMP/lumen-cert.p12"
           # shellcheck disable=SC2086
           security list-keychains -d user -s "$KEYCHAIN" $EXISTING
@@ -256,7 +256,7 @@ jobs:
       - name: Install Linux AppImage packaging helpers
         if: matrix.package == 'linux'
         shell: bash
-        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils patchelf squashfs-tools binutils
+        run: sudo apt-get update && sudo apt-get install -y desktop-file-utils patchelf squashfs-tools binutils imagemagick
 
       - name: Package Linux AppImage and deb
         if: matrix.package == 'linux'

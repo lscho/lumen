@@ -155,12 +155,12 @@ jobs:
         include:
           - key: macos-aarch64
             name: macOS arm64
-            os: macos-15
+            os: macos-14
             target: aarch64-apple-darwin
             package: macos
           - key: macos-x86_64
             name: macOS Intel
-            os: macos-15
+            os: macos-14
             target: x86_64-apple-darwin
             package: macos
           - key: windows-x86_64

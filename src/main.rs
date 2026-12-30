@@ -222,6 +222,9 @@ struct AppState {
     /// 图生图（含局部重绘）默认保存目录；空字符串表示系统下载目录。
     #[serde(default)]
     image_to_image_dir: String,
+    /// 用户选择「跳过这个版本」的版本号；顶栏不再为该版本显示提醒，手动检查不受影响。
+    #[serde(default)]
+    skipped_update_version: String,
 }
 
 fn default_auto_check_update() -> bool {
@@ -262,6 +265,183 @@ fn update_ui_action(
             (UpdateUiAction::Install, true, "重试安装")
         }
         updates::UpdateState::InstallFailed(_) => (UpdateUiAction::OpenPage, true, "前往下载"),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogPrimary {
+    Check,
+    Install,
+    OpenPage,
+    Restart,
+    Dismiss,
+}
+
+fn topbar_update_hint(state: &updates::UpdateState, skipped_version: &str) -> Option<String> {
+    match state {
+        updates::UpdateState::Found { version, .. } if version != skipped_version => {
+            Some(format!("新版本 {version}"))
+        }
+        updates::UpdateState::Ready { version } => Some(format!("{version} 待重启")),
+        updates::UpdateState::Downloading { percent, .. } => Some(format!("下载中 {percent}%")),
+        _ => None,
+    }
+}
+
+struct UpdateDialogView {
+    title: String,
+    message: String,
+    message_color: Color,
+    show_spinner: bool,
+    percent: Option<u8>,
+    primary_label: &'static str,
+    primary_action: DialogPrimary,
+    secondary_label: Option<&'static str>,
+    show_skip: bool,
+}
+
+/// 「软件更新」原生系统弹窗的纯视图映射（布局与文案对齐 Winc / Sparkle 更新提示）。
+fn update_dialog_view(
+    state: &updates::UpdateState,
+    can_install: bool,
+    current_version: &str,
+) -> UpdateDialogView {
+    match state {
+        updates::UpdateState::Off => UpdateDialogView {
+            title: "自动更新未启用".into(),
+            message: "当前构建未内置有效更新公钥，可从发布页手动下载新版本。".into(),
+            message_color: SUBTEXT,
+            show_spinner: false,
+            percent: None,
+            primary_label: "前往下载",
+            primary_action: DialogPrimary::OpenPage,
+            secondary_label: Some("稍后"),
+            show_skip: false,
+        },
+        updates::UpdateState::Idle => UpdateDialogView {
+            title: "检查更新".into(),
+            message: format!("当前版本 {current_version}，点击下方按钮检查是否有新版本。"),
+            message_color: SUBTEXT,
+            show_spinner: false,
+            percent: None,
+            primary_label: "检查更新",
+            primary_action: DialogPrimary::Check,
+            secondary_label: Some("稍后"),
+            show_skip: false,
+        },
+        updates::UpdateState::Checking => UpdateDialogView {
+            title: "正在检查更新…".into(),
+            message: "正在获取已签名的更新清单并校验签名，请稍候。".into(),
+            message_color: ACCENT,
+            show_spinner: true,
+            percent: None,
+            primary_label: "后台运行",
+            primary_action: DialogPrimary::Dismiss,
+            secondary_label: None,
+            show_skip: false,
+        },
+        updates::UpdateState::Latest => UpdateDialogView {
+            title: "已是最新版本".into(),
+            message: format!("您当前的 Lumen {current_version} 已是最新版本，无需更新。"),
+            message_color: GREEN,
+            show_spinner: false,
+            percent: None,
+            primary_label: "好",
+            primary_action: DialogPrimary::Dismiss,
+            secondary_label: None,
+            show_skip: false,
+        },
+        updates::UpdateState::Found { version, .. } => {
+            if can_install {
+                UpdateDialogView {
+                    title: "新版本的 Lumen 已经发布".into(),
+                    message: format!(
+                        "Lumen {version} 可供下载，您现在的版本是 {current_version}。要现在下载吗？"
+                    ),
+                    message_color: SUBTEXT,
+                    show_spinner: false,
+                    percent: None,
+                    primary_label: "安装更新",
+                    primary_action: DialogPrimary::Install,
+                    secondary_label: Some("稍后"),
+                    show_skip: true,
+                }
+            } else {
+                UpdateDialogView {
+                    title: "新版本的 Lumen 已经发布".into(),
+                    message: format!(
+                        "Lumen {version} 可供下载，您现在的版本是 {current_version}。当前安装方式需前往发布页下载新版本。"
+                    ),
+                    message_color: SUBTEXT,
+                    show_spinner: false,
+                    percent: None,
+                    primary_label: "前往下载",
+                    primary_action: DialogPrimary::OpenPage,
+                    secondary_label: Some("稍后"),
+                    show_skip: true,
+                }
+            }
+        }
+        updates::UpdateState::Downloading { version, percent } => UpdateDialogView {
+            title: format!("正在下载 Lumen {version}…"),
+            message: "下载完成后会自动核对文件大小与签名；关闭本窗口可在后台继续下载。".into(),
+            message_color: SUBTEXT,
+            show_spinner: false,
+            percent: Some(*percent),
+            primary_label: "后台下载",
+            primary_action: DialogPrimary::Dismiss,
+            secondary_label: None,
+            show_skip: false,
+        },
+        updates::UpdateState::Ready { version } => UpdateDialogView {
+            title: "新版本已准备就绪".into(),
+            message: format!("Lumen {version} 已下载并通过签名校验，重启后立即完成安装。"),
+            message_color: GREEN,
+            show_spinner: false,
+            percent: None,
+            primary_label: if can_install {
+                "重启并安装"
+            } else {
+                "前往下载"
+            },
+            primary_action: if can_install {
+                DialogPrimary::Restart
+            } else {
+                DialogPrimary::OpenPage
+            },
+            secondary_label: Some("稍后"),
+            show_skip: false,
+        },
+        updates::UpdateState::Failed(error) => UpdateDialogView {
+            title: "检查更新失败".into(),
+            message: error.clone(),
+            message_color: WARNING_COLOR,
+            show_spinner: false,
+            percent: None,
+            primary_label: "重试",
+            primary_action: DialogPrimary::Check,
+            secondary_label: Some("稍后"),
+            show_skip: false,
+        },
+        updates::UpdateState::InstallFailed(error) => UpdateDialogView {
+            title: "更新安装未完成".into(),
+            message: error.clone(),
+            message_color: WARNING_COLOR,
+            show_spinner: false,
+            percent: None,
+            primary_label: if can_install {
+                "重试安装"
+            } else {
+                "前往下载"
+            },
+            primary_action: if can_install {
+                DialogPrimary::Install
+            } else {
+                DialogPrimary::OpenPage
+            },
+            secondary_label: Some("稍后"),
+            show_skip: false,
+        },
     }
 }
 
@@ -598,6 +778,7 @@ impl Default for AppState {
             auto_check_update: default_auto_check_update(),
             text_to_image_dir: String::new(),
             image_to_image_dir: String::new(),
+            skipped_update_version: String::new(),
         }
     }
 }
@@ -1843,7 +2024,11 @@ fn canvas_ai_window_id() -> cpui::Window {
     cpui::Window::named("lumen-canvas-ai")
 }
 
-fn secondary_window_ids() -> [cpui::Window; 10] {
+fn update_dialog_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-update")
+}
+
+fn secondary_window_ids() -> [cpui::Window; 11] {
     [
         settings_window_id(),
         redraw_window_id(),
@@ -1855,6 +2040,7 @@ fn secondary_window_ids() -> [cpui::Window; 10] {
         confirm_dialog_window_id(),
         preview_window_id(),
         canvas_ai_window_id(),
+        update_dialog_window_id(),
     ]
 }
 
@@ -2777,6 +2963,10 @@ struct Workbench {
     history_query: String,
     history_filter: String,
     show_settings: bool,
+    show_update_dialog: bool,
+    update_dialog_parent: cpui::Window,
+    #[cfg(test)]
+    update_state_override: Option<updates::UpdateState>,
     settings_section: String,
     settings_query: String,
     interface_name: String,
@@ -2982,6 +3172,10 @@ impl Workbench {
             history_query: String::new(),
             history_filter: "全部".into(),
             show_settings: false,
+            show_update_dialog: false,
+            update_dialog_parent: cpui::Window::MAIN,
+            #[cfg(test)]
+            update_state_override: None,
             settings_section: "接口".into(),
             settings_query: String::new(),
             interface_name: String::new(),
@@ -3155,6 +3349,17 @@ impl Workbench {
         if !self.update_waker_set {
             updates::set_waker(ui.waker());
             self.update_waker_set = true;
+        }
+        #[cfg(test)]
+        if let Some(override_state) = self.update_state_override.clone() {
+            self.update_state = override_state;
+            if matches!(
+                self.update_state,
+                updates::UpdateState::Checking | updates::UpdateState::Downloading { .. }
+            ) {
+                ui.request_repaint_after(Duration::from_millis(250));
+            }
+            return;
         }
         self.update_state = updates::state();
         if matches!(
@@ -3350,10 +3555,14 @@ impl Workbench {
             UpdateUiAction::Check => {
                 self.update_action_error = None;
                 updates::check();
+                self.update_state = updates::state();
+                self.open_update_dialog(true);
             }
             UpdateUiAction::Install => {
                 self.update_action_error = None;
                 updates::install();
+                self.update_state = updates::state();
+                self.open_update_dialog(true);
             }
             UpdateUiAction::Restart => {
                 self.update_action_error = None;
@@ -3363,6 +3572,195 @@ impl Workbench {
             }
             UpdateUiAction::OpenPage => self.open_update_release_page(),
             UpdateUiAction::None => {}
+        }
+    }
+
+    fn open_update_dialog(&mut self, from_settings: bool) {
+        self.update_dialog_parent = if from_settings {
+            settings_window_id()
+        } else {
+            cpui::Window::MAIN
+        };
+        self.show_update_dialog = true;
+        self.raise_windows.push(update_dialog_window_id());
+    }
+
+    fn skip_update_version(&mut self, version: &str) {
+        self.store.state.skipped_update_version = version.to_string();
+        self.save();
+    }
+
+    fn run_update_dialog_primary(&mut self, action: DialogPrimary, ui: &mut Ui<'_>) {
+        match action {
+            DialogPrimary::Check => {
+                self.update_action_error = None;
+                updates::check();
+                self.update_state = updates::state();
+            }
+            DialogPrimary::Install => {
+                self.update_action_error = None;
+                updates::install();
+                self.update_state = updates::state();
+            }
+            DialogPrimary::OpenPage => self.open_update_release_page(),
+            DialogPrimary::Restart => {
+                self.update_action_error = None;
+                updates::restart();
+                self.save();
+                ui.quit();
+            }
+            DialogPrimary::Dismiss => {
+                self.close_dialog_tree(update_dialog_window_id());
+                ui.close_window();
+            }
+        }
+    }
+
+    /// 软件更新原生窗口（对齐 Winc / Sparkle 更新提示样式：图标 + 标题 + 说明 + 跳过/安装按钮），
+    /// 检查中、下载进度、下载完成重启安装均在同一窗口内完成状态流转。
+    fn draw_update_dialog_window(&mut self, ui: &mut Ui<'_>) {
+        self.poll_updates(ui);
+        ui.set_title("软件更新");
+        if ui.key_pressed(Key::Escape) {
+            self.close_dialog_tree(update_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+
+        let current_version = updates::CURRENT_VERSION;
+        let can_install = updates::can_install();
+        let view = update_dialog_view(&self.update_state, can_install, current_version);
+        let found_version = match &self.update_state {
+            updates::UpdateState::Found { version, .. } => Some(version.clone()),
+            _ => None,
+        };
+
+        let btn_theme = dialog_button_theme(ui.theme());
+        let mut close_window = false;
+        let mut skip_version: Option<String> = None;
+        let mut primary_clicked = false;
+
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .p(22)
+            .gap(14)
+            .bg(SURFACE)
+            .children(|ui| {
+                ui.row().w_fill().gap(16).items_center().children(|ui| {
+                    ui.column()
+                        .w(72)
+                        .h(72)
+                        .items_center()
+                        .justify_center()
+                        .children(|ui| {
+                            ui.image(&self.logo).size(64, 64).alt("Lumen");
+                        });
+                    ui.column().w_fill().gap(8).children(|ui| {
+                        ui.text(&view.title)
+                            .font_semibold()
+                            .text_size(17)
+                            .text_color(TEXT)
+                            .line_clamp(2);
+                        ui.text(&view.message)
+                            .text_size(13)
+                            .text_color(view.message_color)
+                            .line_clamp(3);
+                    });
+                });
+
+                if view.show_spinner {
+                    ui.row()
+                        .w_fill()
+                        .gap(10)
+                        .items_center()
+                        .pl(88)
+                        .children(|ui| {
+                            ui.spinner().size(16);
+                            ui.text("正在连接更新服务器…")
+                                .text_size(12)
+                                .text_color(SUBTEXT);
+                        });
+                }
+                if let Some(percent) = view.percent {
+                    ui.column().w_fill().gap(6).pl(88).children(|ui| {
+                        ui.row().w_fill().items_center().gap(10).children(|ui| {
+                            ui.progress(f64::from(percent) / 100.0).w_fill();
+                            ui.text(format!("{percent}%"))
+                                .text_size(12)
+                                .text_color(ACCENT);
+                        });
+                    });
+                }
+
+                if let Some(error) = self.update_action_error.as_deref() {
+                    ui.text(format!("打开发布页失败：{error}"))
+                        .text_size(12)
+                        .text_color(WARNING_COLOR)
+                        .line_clamp(2);
+                }
+
+                ui.spacer();
+                ui.row().w_fill().items_center().gap(10).children(|ui| {
+                    if view.show_skip
+                        && ui.with_theme(btn_theme, |ui| {
+                            ui.button("跳过这个版本")
+                                .variant(cpui::ButtonVariant::Secondary)
+                                .clicked()
+                        })
+                        && let Some(version) = &found_version
+                    {
+                        skip_version = Some(version.clone());
+                    }
+                    ui.spacer();
+                    if let Some(secondary) = view.secondary_label
+                        && ui.with_theme(btn_theme, |ui| {
+                            ui.button(secondary)
+                                .variant(cpui::ButtonVariant::Secondary)
+                                .clicked()
+                        })
+                    {
+                        close_window = true;
+                    }
+                    let icon = match view.primary_action {
+                        DialogPrimary::Check => Some(IconName::Refresh),
+                        DialogPrimary::Install => Some(IconName::Download),
+                        DialogPrimary::OpenPage => Some(IconName::ArrowUpRight),
+                        DialogPrimary::Restart => Some(IconName::ArrowUp),
+                        DialogPrimary::Dismiss => None,
+                    };
+                    let clicked = ui.with_theme(btn_theme, |ui| {
+                        let el = ui.button(view.primary_label).primary();
+                        let el = match icon {
+                            Some(icon) => el.icon(icon),
+                            None => el,
+                        };
+                        el.w(if view.primary_label.len() >= 12 {
+                            118
+                        } else {
+                            96
+                        })
+                        .clicked()
+                    });
+                    if clicked {
+                        primary_clicked = true;
+                    }
+                });
+            });
+
+        if close_window {
+            self.close_dialog_tree(update_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+        if let Some(version) = skip_version {
+            self.skip_update_version(&version);
+            self.close_dialog_tree(update_dialog_window_id());
+            ui.close_window();
+            return;
+        }
+        if primary_clicked || ui.key_pressed(Key::Enter) {
+            self.run_update_dialog_primary(view.primary_action, ui);
         }
     }
 
@@ -4049,15 +4447,10 @@ impl Workbench {
                         }
                     });
                     ui.spacer();
-                    let update_hint = match &self.update_state {
-                        updates::UpdateState::Found { version, .. } => {
-                            Some(format!("新版本 {version}"))
-                        }
-                        updates::UpdateState::Ready { version } => {
-                            Some(format!("{version} 待重启"))
-                        }
-                        _ => None,
-                    };
+                    let update_hint = topbar_update_hint(
+                        &self.update_state,
+                        &self.store.state.skipped_update_version,
+                    );
                     if let Some(label) = update_hint {
                         let mut update_theme = base_theme;
                         update_theme.secondary = ACCENT_DARK;
@@ -4066,11 +4459,10 @@ impl Workbench {
                             ui.button(label)
                                 .icon(IconName::Download)
                                 .variant(cpui::ButtonVariant::Secondary)
-                                .tooltip("发现可用更新，点击前往「软件更新」")
+                                .tooltip("打开软件更新窗口")
                                 .clicked()
                         }) {
-                            self.settings_section = "关于".into();
-                            self.open_settings_window(ui);
+                            self.open_update_dialog(false);
                         }
                     }
                     let mut settings_theme = base_theme;
@@ -11665,6 +12057,8 @@ impl Workbench {
             Some(self.category_form_parent)
         } else if id == confirm_dialog_window_id() {
             Some(self.confirm_parent)
+        } else if id == update_dialog_window_id() {
+            Some(self.update_dialog_parent)
         } else if id == key_dialog_window_id() {
             Some(settings_window_id())
         } else {
@@ -11689,6 +12083,8 @@ impl Workbench {
             self.show_key_dialog
         } else if id == confirm_dialog_window_id() {
             self.pending_delete.is_some()
+        } else if id == update_dialog_window_id() {
+            self.show_update_dialog
         } else if id == preview_window_id() {
             self.preview_item.is_some()
         } else if id == canvas_ai_window_id() {
@@ -11763,6 +12159,12 @@ impl Workbench {
                 .size(450, 205)
                 .resizable(false)
                 .centered()
+        } else if id == update_dialog_window_id() {
+            Options::new("软件更新")
+                .size(560, 256)
+                .resizable(false)
+                .centered()
+                .icon(self.logo.clone())
         } else if id == preview_window_id() {
             Options::new("原图预览")
                 .size(1080, 800)
@@ -11788,7 +12190,7 @@ impl Workbench {
         if let Some(parent) = self.dialog_parent(id)
             && parent != cpui::Window::MAIN
             && parent != id
-            && let Some((_, (px, py), _)) = self
+            && let Some((_, (px, py), (pw, ph))) = self
                 .window_geometry
                 .iter()
                 .find(|(window, _, _)| *window == parent)
@@ -11797,6 +12199,9 @@ impl Workbench {
                 if id == template_editor_window_id() && parent == template_picker_window_id() {
                     // 选择模板(960宽)左侧分类栏 220 宽完全露出，顶部「新建模板」按钮与右侧列表边缘同时可见。
                     (236.0, 52.0)
+                } else if id == update_dialog_window_id() {
+                    // 系统更新弹窗相对父窗口（如设置窗口）居中显示，贴近原生系统提示体验。
+                    ((pw - 560.0).max(16.0) * 0.5, (ph - 256.0).max(16.0) * 0.5)
                 } else {
                     (48.0, 56.0)
                 };
@@ -11840,6 +12245,8 @@ impl Workbench {
             self.key_notice = None;
         } else if id == confirm_dialog_window_id() {
             self.pending_delete = None;
+        } else if id == update_dialog_window_id() {
+            self.show_update_dialog = false;
         } else if id == preview_window_id() {
             self.preview_item = None;
         } else if id == canvas_ai_window_id() {
@@ -11904,6 +12311,7 @@ impl Workbench {
         self.category_error = None;
         self.show_canvas_ai = false;
         self.pending_delete = None;
+        self.show_update_dialog = false;
         self.preview_item = None;
         self.raise_windows.clear();
     }
@@ -12021,6 +12429,8 @@ impl Workbench {
             self.draw_key_dialog_window(ui);
         } else if id == confirm_dialog_window_id() {
             self.draw_confirm_delete_window(ui);
+        } else if id == update_dialog_window_id() {
+            self.draw_update_dialog_window(ui);
         } else if id == preview_window_id() {
             self.draw_preview_window(ui);
         } else if id == canvas_ai_window_id() {

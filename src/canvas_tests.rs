@@ -965,7 +965,7 @@ fn all_dialog_windows_are_native_windows_and_close_via_esc_not_top_right_x() {
         return;
     };
     let ids = secondary_window_ids();
-    assert_eq!(ids.len(), 10);
+    assert_eq!(ids.len(), 11);
 
     seed_selected_node_with_bitmap(&mut test);
     // 逐一以最小合法状态打开每个原生弹窗窗口。
@@ -994,6 +994,9 @@ fn all_dialog_windows_are_native_windows_and_close_via_esc_not_top_right_x() {
         } else if id == canvas_ai_window_id() {
             test.app.canvas_ai = CanvasAi::Variation;
             test.app.show_canvas_ai = true;
+        } else if id == update_dialog_window_id() {
+            test.app.update_dialog_parent = cpui::Window::MAIN;
+            test.app.show_update_dialog = true;
         }
         for _ in 0..2 {
             test.frame();
@@ -2957,6 +2960,226 @@ fn storage_settings_page_renders_and_supports_input_dialog_and_reset() {
         test.app.store.state.image_to_image_dir,
         picked.to_string_lossy()
     );
+
+    let root = test.app.store.root.clone();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn update_dialog_view_matches_winc_copy_and_button_mapping() {
+    let current = updates::CURRENT_VERSION;
+    let found = updates::UpdateState::Found {
+        version: "0.9.9".into(),
+        notes: String::new(),
+    };
+    let install_view = update_dialog_view(&found, true, current);
+    assert_eq!(install_view.title, "新版本的 Lumen 已经发布");
+    assert_eq!(
+        install_view.message,
+        format!("Lumen 0.9.9 可供下载，您现在的版本是 {current}。要现在下载吗？")
+    );
+    assert_eq!(install_view.primary_label, "安装更新");
+    assert_eq!(install_view.primary_action, DialogPrimary::Install);
+    assert_eq!(install_view.secondary_label, Some("稍后"));
+    assert!(install_view.show_skip);
+
+    let page_view = update_dialog_view(&found, false, current);
+    assert_eq!(page_view.primary_label, "前往下载");
+    assert_eq!(page_view.primary_action, DialogPrimary::OpenPage);
+    assert!(page_view.show_skip);
+
+    let latest = update_dialog_view(&updates::UpdateState::Latest, true, current);
+    assert_eq!(latest.primary_label, "好");
+    assert_eq!(latest.secondary_label, None);
+    assert_eq!(latest.primary_action, DialogPrimary::Dismiss);
+
+    let checking = update_dialog_view(&updates::UpdateState::Checking, true, current);
+    assert!(checking.show_spinner);
+    assert_eq!(checking.primary_action, DialogPrimary::Dismiss);
+
+    let downloading = update_dialog_view(
+        &updates::UpdateState::Downloading {
+            version: "0.9.9".into(),
+            percent: 42,
+        },
+        true,
+        current,
+    );
+    assert_eq!(downloading.percent, Some(42));
+    assert_eq!(downloading.primary_label, "后台下载");
+
+    let ready = update_dialog_view(
+        &updates::UpdateState::Ready {
+            version: "0.9.9".into(),
+        },
+        true,
+        current,
+    );
+    assert_eq!(ready.primary_label, "重启并安装");
+    assert_eq!(ready.primary_action, DialogPrimary::Restart);
+
+    let failed = update_dialog_view(
+        &updates::UpdateState::Failed("网络错误".into()),
+        true,
+        current,
+    );
+    assert_eq!(failed.title, "检查更新失败");
+    assert_eq!(failed.message, "网络错误");
+    assert_eq!(failed.primary_label, "重试");
+    assert_eq!(failed.primary_action, DialogPrimary::Check);
+
+    let install_failed = update_dialog_view(
+        &updates::UpdateState::InstallFailed("磁盘不足".into()),
+        true,
+        current,
+    );
+    assert_eq!(install_failed.primary_label, "重试安装");
+    assert_eq!(install_failed.primary_action, DialogPrimary::Install);
+
+    // 顶栏提醒与跳过版本过滤
+    assert_eq!(
+        topbar_update_hint(&found, ""),
+        Some("新版本 0.9.9".to_string())
+    );
+    assert_eq!(topbar_update_hint(&found, "0.9.9"), None);
+    assert_eq!(
+        topbar_update_hint(
+            &updates::UpdateState::Ready {
+                version: "0.9.9".into()
+            },
+            "0.9.9"
+        ),
+        Some("0.9.9 待重启".to_string())
+    );
+}
+
+#[test]
+fn topbar_update_pill_pops_native_update_dialog_and_skip_hides_pill() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let main = cpui::Window::MAIN;
+    let update_win = update_dialog_window_id();
+    test.app.page = Page::Studio;
+    test.app.update_state_override = Some(updates::UpdateState::Found {
+        version: "0.9.9".into(),
+        notes: String::new(),
+    });
+    for _ in 0..3 {
+        test.frame();
+    }
+
+    assert!(!test.matching_points(main, "新版本 0.9.9").is_empty());
+    test.click_label(main, "新版本 0.9.9");
+    for _ in 0..3 {
+        test.frame();
+    }
+
+    assert!(
+        test.is_open(update_win),
+        "点击顶栏新版本胶囊应弹出软件更新原生窗口"
+    );
+    assert!(!test.app.show_settings, "不应再跳转打开设置窗口");
+    assert!(!test.is_open(settings_window_id()));
+    assert_eq!(test.app.dialog_parent(update_win), Some(main));
+
+    assert!(
+        !test
+            .matching_points(update_win, "新版本的 Lumen 已经发布")
+            .is_empty()
+    );
+    let expected_msg = if updates::can_install() {
+        format!(
+            "Lumen 0.9.9 可供下载，您现在的版本是 {}。要现在下载吗？",
+            updates::CURRENT_VERSION
+        )
+    } else {
+        format!(
+            "Lumen 0.9.9 可供下载，您现在的版本是 {}。当前安装方式需前往发布页下载新版本。",
+            updates::CURRENT_VERSION
+        )
+    };
+    assert!(!test.matching_points(update_win, &expected_msg).is_empty());
+    assert!(!test.matching_points(update_win, "跳过这个版本").is_empty());
+    assert!(!test.matching_points(update_win, "稍后").is_empty());
+    assert!(test.matching_points(update_win, "关闭").is_empty());
+    let primary_label = if updates::can_install() {
+        "安装更新"
+    } else {
+        "前往下载"
+    };
+    assert!(!test.matching_points(update_win, primary_label).is_empty());
+
+    // 点击「跳过这个版本」：关闭弹窗、写入 state.json，且顶栏不再显示该版本提醒。
+    test.click_label(update_win, "跳过这个版本");
+    for _ in 0..3 {
+        test.frame();
+    }
+    assert!(!test.app.show_update_dialog);
+    assert!(!test.is_open(update_win));
+    assert_eq!(test.app.store.state.skipped_update_version, "0.9.9");
+    assert!(test.matching_points(main, "新版本 0.9.9").is_empty());
+
+    let reloaded = Store::load(test.app.store.root.clone());
+    assert_eq!(reloaded.state.skipped_update_version, "0.9.9");
+
+    let root = test.app.store.root.clone();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn settings_update_dialog_is_parented_to_settings_and_cascades() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let settings = settings_window_id();
+    let update_win = update_dialog_window_id();
+    test.app.update_state_override = Some(updates::UpdateState::Checking);
+    test.app.show_settings = true;
+    for _ in 0..3 {
+        test.frame();
+    }
+
+    // 模拟设置窗口手动检查更新弹出的更新窗口（从设置窗口上下文弹出）。
+    test.app.open_update_dialog(true);
+    for _ in 0..3 {
+        test.frame();
+    }
+    assert!(test.is_open(update_win));
+    assert_eq!(test.app.dialog_parent(update_win), Some(settings));
+    assert_eq!(
+        test.app.window_options(update_win).parent,
+        Some(settings),
+        "从设置弹出的更新窗口应设置 .parent 为设置窗口"
+    );
+    assert!(
+        !test.matching_points(update_win, "正在检查更新…").is_empty(),
+        "手动检查时应弹出窗口展示正在检查更新状态"
+    );
+
+    // Esc 只关闭更新弹窗，不影响设置窗口。
+    test.key_in(update_win, Key::Escape);
+    for _ in 0..3 {
+        test.frame();
+    }
+    assert!(!test.app.show_update_dialog);
+    assert!(!test.is_open(update_win));
+    assert!(test.app.show_settings);
+    assert!(test.is_open(settings));
+
+    // 再次打开后关闭设置窗口，子弹窗必须级联关闭且不会被重新打开。
+    test.app.open_update_dialog(true);
+    for _ in 0..2 {
+        test.frame();
+    }
+    assert!(test.is_open(update_win));
+    test.close_via_system(settings);
+    for _ in 0..4 {
+        test.frame();
+    }
+    assert!(!test.is_open(settings));
+    assert!(!test.is_open(update_win));
+    assert!(!test.app.show_update_dialog);
 
     let root = test.app.store.root.clone();
     let _ = fs::remove_dir_all(&root);

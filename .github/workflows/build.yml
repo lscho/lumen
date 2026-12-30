@@ -403,7 +403,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.prepare.outputs.release-tag }}
-          target_commitish: ${{ needs.prepare.outputs.source-sha }}
+          # workflow_dispatch(retry_tag) 下标签提交可能已不在分支顶端，GITHUB_TOKEN 对非分支顶端 commitish
+          # 创建 Release 会报 403 Resource not accessible by integration；tag 已存在时 target_commitish 不会被使用，故分支事件传分支名。
+          target_commitish: ${{ github.ref_type == 'tag' && needs.prepare.outputs.source-sha || github.ref_name }}
           name: Lumen ${{ needs.prepare.outputs.version }}
           draft: true
           prerelease: ${{ needs.prepare.outputs.is-prerelease == 'true' }}

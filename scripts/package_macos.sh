@@ -45,15 +45,22 @@ if command -v vtool >/dev/null; then
   fi
 fi
 
-rm -rf "$app" "$iconset" "$zip" "$dmg" "$bundle_root/dmg"
-mkdir -p "$app/Contents/MacOS" "$resources" "$iconset" "$bundle_root/dmg"
+workdir="$(mktemp -d)"
+trap 'rm -rf "$workdir"' EXIT
+
+rm -rf "$app" "$iconset" "$zip" "$dmg"
+mkdir -p "$app/Contents/MacOS" "$resources" "$iconset"
+
+# Full-bleed opaque icon canvas prevents macOS from drawing a light squircle backing ring.
+icon_source="$workdir/icon-macos-fullbleed.png"
+python3 "$root/scripts/make_macos_icon.py" "$root/assets/lumen-logo.png" "$icon_source"
 
 copy_icon_size() {
   local logical_size="$1"
   local pixel_size="$2"
   local suffix="$3"
   sips --resampleHeightWidth "$pixel_size" "$pixel_size" \
-    "$root/assets/lumen-logo.png" --out "$iconset/icon_${logical_size}${suffix}.png" >/dev/null
+    "$icon_source" --out "$iconset/icon_${logical_size}${suffix}.png" >/dev/null
 }
 
 copy_icon_size 16x16 16 ""
@@ -99,10 +106,9 @@ cp "$root/assets/lumen-logo.png" "$resources/lumen-logo.png"
 [[ -f "$root/LICENSE" ]] && cp "$root/LICENSE" "$resources/LICENSE"
 printf 'Lumen %s\n' "$version" > "$resources/README.txt"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+touch "$app"
 
 sign_identity="${SIGN_IDENTITY:--}"
-workdir="$(mktemp -d)"
-trap 'rm -rf "$workdir"' EXIT
 
 sign_args=(--force --deep --sign "$sign_identity")
 if [[ "$sign_identity" != "-" ]]; then
@@ -110,12 +116,6 @@ if [[ "$sign_identity" != "-" ]]; then
 fi
 codesign "${sign_args[@]}" "$app"
 codesign --verify --deep --strict "$app"
-
-# Build DMG.
-hdiutil create -volname "Lumen" -srcfolder "$app" -ov -format UDZO "$dmg" >/dev/null || {
-  echo "hdiutil could not create a DMG on this host" >&2
-  [[ "${CI:-}" == "true" ]] && exit 1
-}
 
 notarize_artifact() {
   local file="$1"
@@ -152,7 +152,7 @@ if [[ "${REQUIRE_NOTARIZATION:-0}" == "1" && "$notary_enabled" != "1" ]]; then
   exit 1
 fi
 
-# Notarize and staple the .app, then rebuild containers from the stapled bundle.
+# Notarize and staple the .app first so both DMG and ZIP ship the stapled ticket.
 if [[ "$notary_enabled" == "1" ]]; then
   notary_app_zip="$workdir/Lumen-notary.zip"
   ditto --keepParent -c -k "$app" "$notary_app_zip"
@@ -160,12 +160,18 @@ if [[ "$notary_enabled" == "1" ]]; then
   xcrun stapler staple "$app"
   codesign --verify --deep --strict "$app"
   spctl --assess --type execute --verbose "$app"
-  rm -f "$dmg"
-  hdiutil create -volname "Lumen" -srcfolder "$app" -ov -format UDZO "$dmg" >/dev/null
+fi
+
+# Build DMG once (Lumen.app + Applications symlink + window layout), then sign/notarize it.
+bash "$root/scripts/create_macos_dmg.sh" "$app" "$dmg"
+if [[ "$sign_identity" != "-" ]]; then
   codesign --force --options runtime --timestamp --sign "$sign_identity" "$dmg"
   codesign --verify "$dmg"
+fi
+if [[ "$notary_enabled" == "1" ]]; then
   notarize_artifact "$dmg" "DMG"
   xcrun stapler staple "$dmg"
+  xcrun stapler validate "$dmg"
 fi
 
 # Update-ready ZIP created AFTER notarization/stapling so updates carry the stapled ticket too.

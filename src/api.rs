@@ -3,6 +3,9 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Value, json};
 
+/// ureq 默认的 10 MiB 响应体上限不足以承载 4K `b64_json` 大图，放宽到 256 MiB。
+const MAX_RESPONSE_BODY: u64 = 256 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct ImageRequest {
     pub base_url: String,
@@ -43,6 +46,7 @@ pub struct ImageResult {
 pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(180)))
+        .input_buffer_size(512 * 1024)
         .build()
         .into();
     let protocol = request.protocol.to_ascii_lowercase();
@@ -59,6 +63,70 @@ pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
     } else {
         generate_openai_generation(&agent, request)
     }
+}
+
+/// 拉取 OpenAI 兼容接口的模型列表，只保留 `gpt-image` 系列生图模型并去重。
+pub fn fetch_openai_image_models(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+    let base_url = base_url.trim();
+    let api_key = api_key.trim();
+    if base_url.is_empty() {
+        return Err("请填写接口地址".into());
+    }
+    if api_key.is_empty() {
+        return Err("请填写 API Key".into());
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
+        .into();
+    let endpoint = join_endpoint(base_url, "models");
+    let mut response = agent
+        .get(&endpoint)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .header("Accept", "application/json")
+        .call()
+        .map_err(|error| format_http_error(&endpoint, error))?;
+    let payload = read_body_json(
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY)
+            .reader(),
+        "无法解析模型列表返回值",
+    )?;
+    parse_openai_image_models(&payload)
+}
+
+fn parse_openai_image_models(payload: &Value) -> Result<Vec<String>, String> {
+    let entries = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            payload
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .map(|message| format!("模型接口错误：{message}"))
+                .unwrap_or_else(|| "模型接口返回中没有 data 数组".to_string())
+        })?;
+    let mut models: Vec<String> = Vec::new();
+    for entry in entries {
+        let Some(id) = entry
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if is_gpt_image_model(id) && !models.iter().any(|model| model == id) {
+            models.push(id.to_string());
+        }
+    }
+    Ok(models)
+}
+
+fn is_gpt_image_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("gpt-image")
 }
 
 pub fn test_connection(
@@ -116,10 +184,14 @@ fn generate_openai_generation(
         .header("Content-Type", "application/json")
         .send_json(body)
         .map_err(|error| format_http_error(&endpoint, error))?;
-    let payload: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|error| format!("无法解析图片接口返回值：{error}"))?;
+    let payload = read_body_json(
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY)
+            .reader(),
+        "无法解析图片接口返回值",
+    )?;
     parse_openai_images(agent, payload)
 }
 
@@ -203,10 +275,14 @@ fn generate_openai_edit(
         )
         .send(body)
         .map_err(|error| format_http_error(&endpoint, error))?;
-    let payload: Value = response
-        .body_mut()
-        .read_json()
-        .map_err(|error| format!("无法解析图片编辑接口返回值：{error}"))?;
+    let payload = read_body_json(
+        response
+            .body_mut()
+            .with_config()
+            .limit(MAX_RESPONSE_BODY)
+            .reader(),
+        "无法解析图片编辑接口返回值",
+    )?;
     parse_openai_images(agent, payload)
 }
 
@@ -248,10 +324,14 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
             .header("Content-Type", "application/json")
             .send_json(body.clone())
             .map_err(|error| format_http_error(&endpoint, error))?;
-        let payload: Value = response
-            .body_mut()
-            .read_json()
-            .map_err(|error| format!("无法解析 Gemini 返回值：{error}"))?;
+        let payload = read_body_json(
+            response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BODY)
+                .reader(),
+            "无法解析 Gemini 返回值",
+        )?;
         let image = payload
             .pointer("/candidates/0/content/parts")
             .and_then(Value::as_array)
@@ -307,10 +387,14 @@ fn parse_openai_images(agent: &ureq::Agent, payload: Value) -> Result<Vec<ImageR
                     .call()
                     .map_err(|error| format_http_error(url, error))?;
                 return Ok(ImageResult {
-                    bytes: response
-                        .body_mut()
-                        .read_to_vec()
-                        .map_err(|error| format!("无法下载生成图片：{error}"))?,
+                    bytes: read_body_bytes(
+                        response
+                            .body_mut()
+                            .with_config()
+                            .limit(MAX_RESPONSE_BODY)
+                            .reader(),
+                        "无法下载生成图片",
+                    )?,
                     mime_type: "image/png".into(),
                 });
             }
@@ -376,6 +460,34 @@ fn format_http_error(endpoint: &str, error: ureq::Error) -> String {
     format!("请求 {endpoint} 失败：{error}")
 }
 
+/// 读取响应体；macOS 下 ureq 在长时间分块读取时偶发 setsockopt EINVAL（InvalidInput），
+/// 该错误发生在读取前，重试即可，避免大图 Base64 响应偶发解析失败。
+fn read_body_bytes<R: std::io::Read>(mut reader: R, label: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut invalid_streak = 0;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(bytes),
+            Ok(read) => {
+                invalid_streak = 0;
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            Err(error)
+                if error.kind() == std::io::ErrorKind::InvalidInput && invalid_streak < 8 =>
+            {
+                invalid_streak += 1;
+            }
+            Err(error) => return Err(format!("{label}：{error}")),
+        }
+    }
+}
+
+fn read_body_json<R: std::io::Read>(reader: R, label: &str) -> Result<Value, String> {
+    let bytes = read_body_bytes(reader, label)?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{label}：{error}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -399,12 +511,138 @@ mod tests {
     }
 
     #[test]
+    fn filters_openai_models_to_unique_gpt_image_ids() {
+        let payload = json!({
+            "data": [
+                { "id": "gpt-4o" },
+                { "id": "gpt-image-1" },
+                { "id": " text-embedding-3-large " },
+                { "id": "GPT-IMAGE-1.5" },
+                { "id": "openai/gpt-image-1-mini" },
+                { "id": "gpt-image-1" },
+                { "id": "dall-e-3" },
+                { "id": "   " },
+                { "name": "missing-id" }
+            ]
+        });
+        assert_eq!(
+            parse_openai_image_models(&payload).unwrap(),
+            vec!["gpt-image-1", "GPT-IMAGE-1.5", "openai/gpt-image-1-mini"]
+        );
+        assert!(
+            parse_openai_image_models(&json!({ "data": [{ "id": "gpt-5" }] }))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_openai_image_models(&json!({ "error": { "message": "bad key" } }))
+                .unwrap_err()
+                .contains("bad key")
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_model_fetch_input_before_network_access() {
+        assert_eq!(
+            fetch_openai_image_models("", "sk-test").unwrap_err(),
+            "请填写接口地址"
+        );
+        assert_eq!(
+            fetch_openai_image_models("https://example.test/v1", "  ").unwrap_err(),
+            "请填写 API Key"
+        );
+    }
+
+    #[test]
     fn parses_base64_openai_result() {
         let agent: ureq::Agent = ureq::Agent::config_builder().build().into();
         let payload = json!({ "data": [{ "b64_json": BASE64.encode(b"png") }] });
         let images = parse_openai_images(&agent, payload).expect("image result");
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].bytes, b"png");
+    }
+
+    #[test]
+    fn parses_large_b64_json_response_beyond_ureq_default_limit() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock image server");
+        let address = listener.local_addr().unwrap();
+        let expected = vec![7u8; 8 * 1024 * 1024];
+        let body = json!({ "data": [{ "b64_json": BASE64.encode(&expected) }] }).to_string();
+        assert!(
+            body.len() > 10 * 1024 * 1024,
+            "测试响应需超过 ureq 默认 10 MiB 上限"
+        );
+
+        let server = std::thread::spawn(move || -> std::io::Result<()> {
+            let (mut stream, _) = listener.accept().expect("accept generation request");
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let mut bytes = Vec::new();
+            let mut buffer = [0u8; 16 * 1024];
+            let header_end = loop {
+                if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+                let read = stream.read(&mut buffer)?;
+                if read == 0 {
+                    return Ok(());
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            };
+            let headers = String::from_utf8_lossy(&bytes[..header_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| {
+                    line.strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + content_length {
+                let read = stream.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                bytes.extend_from_slice(&buffer[..read]);
+            }
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes())?;
+            stream.flush()?;
+            stream.shutdown(std::net::Shutdown::Write)?;
+            while let Ok(read) = stream.read(&mut buffer) {
+                if read == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        });
+
+        let request = ImageRequest {
+            base_url: format!("http://{address}/v1"),
+            api_key: "sk-test".into(),
+            protocol: "openai_compatible".into(),
+            model: "gpt-image-1.5".into(),
+            prompt: "大图".into(),
+            quantity: 1,
+            size: "4096x2304".into(),
+            aspect_ratio: "16:9".into(),
+            image_size: "4K".into(),
+            quality: Some("high".into()),
+            output_format: Some("png".into()),
+            reference_png: None,
+            reference_mime_type: None,
+            reference_filename: None,
+            reference_images: Vec::new(),
+            mask_png: None,
+        };
+        let images = generate(request);
+        server.join().unwrap().expect("mock server");
+        let images = images.expect("large base64 response");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].bytes, expected);
     }
 
     #[test]

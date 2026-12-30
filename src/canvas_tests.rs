@@ -222,6 +222,7 @@ struct CanvasTest {
     clock_ms: u64,
     quit_requested: bool,
     main_open: bool,
+    dialog_requests: Vec<(cpui::Window, cpui::Id, cpui::FileDialogKind)>,
 }
 
 impl CanvasTest {
@@ -242,6 +243,7 @@ impl CanvasTest {
             clock_ms: 0,
             quit_requested: false,
             main_open: true,
+            dialog_requests: Vec::new(),
         };
         test.frame();
         Some(test)
@@ -353,6 +355,10 @@ impl CanvasTest {
 
             if self.main_open {
                 let main_out = self.ctx.frame(&mut self.target, &mut self.app);
+                if let Some((id, dialog)) = &main_out.file_dialog {
+                    self.dialog_requests
+                        .push((cpui::Window::MAIN, *id, dialog.kind));
+                }
                 if !main_out.open_windows.is_empty() && self.apply_open(main_out.open_windows) {
                     changed = true;
                 }
@@ -376,6 +382,10 @@ impl CanvasTest {
                 };
                 slot.ctx.input.time = Some(t);
                 let out = slot.ctx.frame(&mut slot.target, app);
+                if let Some((dialog_id, dialog)) = &out.file_dialog {
+                    let entry = (id, *dialog_id, dialog.kind);
+                    self.dialog_requests.push(entry);
+                }
                 if !out.open_windows.is_empty() {
                     let open = out.open_windows;
                     if self.apply_open(open) {
@@ -485,6 +495,24 @@ impl CanvasTest {
 
     fn shortcut_in(&mut self, win: cpui::Window, shortcut: Shortcut) {
         self.win_ctx_mut(win).input.shortcuts.push(shortcut);
+        self.frame();
+    }
+
+    /// 模拟系统原生文件/文件夹选择窗口关闭：chosen 为 Some 返回所选路径，为 None 模拟系统无法打开选择器。
+    fn complete_last_dialog(&mut self, win: cpui::Window, chosen: Option<PathBuf>) {
+        let (id, kind) = self
+            .dialog_requests
+            .iter()
+            .rev()
+            .find(|(window, _, _)| *window == win)
+            .map(|(_, id, kind)| (*id, *kind))
+            .expect("window should have opened a file dialog");
+        assert_eq!(kind, cpui::FileDialogKind::OpenFolder);
+        let ctx = self.win_ctx_mut(win);
+        match chosen {
+            Some(path) => ctx.input.file_dialog = Some((id, vec![path])),
+            None => ctx.input.file_dialog_unavailable = Some(id),
+        }
         self.frame();
     }
 
@@ -805,6 +833,7 @@ fn fresh_start_has_no_preset_studio_canvas_or_history_data() {
         kind: "OpenAI 兼容".into(),
         base_url: "https://example.test/v1".into(),
         model: "gpt-image-1".into(),
+        models: Vec::new(),
         enabled: true,
         protocol: "openai_compatible".into(),
         granularities: vec!["1K".into()],
@@ -1287,6 +1316,7 @@ fn all_deletes_require_native_confirmation() {
         kind: "OpenAI".into(),
         base_url: "https://api.example.test/v1".into(),
         model: "gpt-image-1".into(),
+        models: Vec::new(),
         enabled: true,
         protocol: "openai_compatible".into(),
         granularities: default_channel_granularities(),
@@ -1686,6 +1716,7 @@ fn studio_ratio_and_dynamic_granularity_controls_update_size_and_layout() {
             kind: "Gemini 原生".into(),
             base_url: "https://example.test".into(),
             model: "gemini-nano-banana-3".into(),
+            models: Vec::new(),
             enabled: true,
             protocol: "gemini_native".into(),
             granularities: vec!["1K".into(), "2K".into()],
@@ -1696,6 +1727,7 @@ fn studio_ratio_and_dynamic_granularity_controls_update_size_and_layout() {
             kind: "OpenAI 兼容".into(),
             base_url: "https://example.test/v1".into(),
             model: "gpt-image-1".into(),
+            models: Vec::new(),
             enabled: true,
             protocol: "openai_compatible".into(),
             granularities: vec!["2K".into(), "4K".into()],
@@ -1861,6 +1893,7 @@ fn settings_granularity_selection_controls_new_channel_and_live_cards() {
 
     test.app.interface_name = "仅2K4K接口".into();
     test.app.interface_model = "gemini-nano-banana-3".into();
+    test.app.interface_key = "sk-test-granularity".into();
     test.app.interface_url = "https://example.test/v1".into();
     let add_pt = loop {
         let pts = test.matching_points(settings_win, "添加接口");
@@ -1946,6 +1979,7 @@ fn studio_ratio_header_shows_hint_and_more_settings_aligns_with_sections() {
         kind: "Gemini 原生".into(),
         base_url: "https://example.test".into(),
         model: "gemini-nano-banana-3".into(),
+        models: Vec::new(),
         enabled: true,
         protocol: "gemini_native".into(),
         granularities: vec!["1K".into(), "2K".into(), "4K".into()],
@@ -2181,4 +2215,749 @@ fn template_dialogs_stack_in_multiple_layers_and_auto_refresh_picker() {
     test.close_via_system(picker_win);
     assert!(!test.is_open(picker_win) && !test.is_open(editor_win));
     assert!(!test.app.show_template && !test.app.show_prompt_editor);
+}
+
+fn multi_model_channel(id: &str, name: &str, protocol: &str, models: &[&str]) -> Channel {
+    let models: Vec<String> = models.iter().map(|model| (*model).to_string()).collect();
+    Channel {
+        id: id.into(),
+        name: name.into(),
+        kind: if protocol == "gemini_native" {
+            "Gemini 原生".into()
+        } else {
+            "OpenAI 兼容".into()
+        },
+        base_url: "https://example.test/v1".into(),
+        model: models.first().cloned().unwrap_or_default(),
+        models,
+        enabled: true,
+        protocol: protocol.into(),
+        granularities: default_channel_granularities(),
+    }
+}
+
+fn scroll_settings_to_label(test: &mut CanvasTest, label: &str) -> (f32, f32) {
+    let win = settings_window_id();
+    for index in 0..40 {
+        let found = test
+            .matching_points(win, label)
+            .into_iter()
+            .map(|(point, _)| point)
+            .find(|(x, y)| *x > 210.0 && *y > 110.0 && *y < 650.0);
+        if let Some(point) = found {
+            return point;
+        }
+        let delta = if index < 18 { 180.0 } else { -180.0 };
+        test.scroll_in(win, (640.0, 420.0), delta);
+    }
+    panic!("设置窗口中未找到可见标签 {label:?}");
+}
+
+#[test]
+fn legacy_channel_models_migrate_and_add_form_requires_api_key() {
+    let legacy: Channel = serde_json::from_value(serde_json::json!({
+        "id": "legacy-1",
+        "name": "旧接口",
+        "kind": "OpenAI 兼容",
+        "base_url": "https://example.test/v1",
+        "model": "gpt-image-1",
+        "enabled": true
+    }))
+    .unwrap();
+    assert_eq!(legacy.available_models(), vec!["gpt-image-1"]);
+    assert_eq!(legacy.default_model(), "gpt-image-1");
+
+    let Some(mut test) = CanvasTest::new(1280.0, 860.0) else {
+        return;
+    };
+    test.app.store.state.channels.clear();
+    test.app.interface_name = "多模型接口".into();
+    test.app.interface_url = "https://api.example.test/v1".into();
+    test.app.interface_protocol = "openai_compatible".into();
+    test.app.interface_models = vec!["gpt-image-1".into(), "gpt-image-1.5".into()];
+
+    test.app.add_interface_from_form();
+    assert!(test.app.store.state.channels.is_empty());
+    assert!(
+        test.app
+            .settings_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("API Key")
+    );
+
+    let secret = "sk-secret-upfront-only";
+    test.app.interface_key = secret.into();
+    test.app.add_interface_from_form();
+    assert_eq!(test.app.store.state.channels.len(), 1);
+    let added = test.app.store.state.channels[0].clone();
+    assert_eq!(added.models, vec!["gpt-image-1", "gpt-image-1.5"]);
+    assert_eq!(added.model, "gpt-image-1");
+    assert_eq!(test.app.channel, "多模型接口");
+    assert_eq!(test.app.model, "gpt-image-1");
+    assert!(test.app.interface_key.is_empty());
+    assert_eq!(
+        CredentialStore::get(&added.id).as_deref(),
+        Some(secret),
+        "新增接口时应立即把密钥写入凭据存储"
+    );
+    let persisted = fs::read_to_string(&test.app.store.path).unwrap();
+    assert!(!persisted.contains(secret), "API Key 不得写入 state.json");
+    assert!(persisted.contains("gpt-image-1.5"));
+
+    // 手动输入框里未点「添加」的模型 ID，在提交时也会一并纳入多模型列表。
+    test.app.interface_name = "Gemini 多模型".into();
+    test.app.interface_url = "https://generativelanguage.googleapis.com".into();
+    test.app.interface_protocol = "gemini_native".into();
+    test.app.interface_key = "sk-gemini-test".into();
+    test.app.interface_model = "gemini-2.5-flash-image".into();
+    test.app.add_interface_from_form();
+    assert_eq!(test.app.store.state.channels.len(), 2);
+    assert_eq!(
+        test.app.store.state.channels[1].models,
+        vec!["gemini-2.5-flash-image"]
+    );
+}
+
+#[test]
+fn openai_fetch_button_only_selects_gpt_image_models_and_manual_add_works() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock model server");
+    let address = listener.local_addr().unwrap();
+    let body = serde_json::json!({
+        "data": [
+            { "id": "gpt-4o" },
+            { "id": "gpt-image-1" },
+            { "id": "gpt-5" },
+            { "id": "gpt-image-1-mini" },
+            { "id": "gpt-image-1" },
+            { "id": "text-embedding-3-small" }
+        ]
+    })
+    .to_string();
+    let (request_tx, request_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept model request");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 1024];
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => {
+                    bytes.extend_from_slice(&buffer[..read]);
+                    if bytes.windows(4).any(|part| part == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = request_tx.send(String::from_utf8_lossy(&bytes).to_string());
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).ok();
+    });
+
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    test.app.store.state.channels.clear();
+    test.app.settings_section = "接口".into();
+    test.app.settings_query.clear();
+    test.app.interface_protocol = "openai_compatible".into();
+    test.app.interface_url = format!("http://{address}/v1");
+    test.app.interface_key = "sk-ui-fetch-secret".into();
+    test.app.show_settings = true;
+    for _ in 0..3 {
+        test.frame();
+    }
+
+    let fetch_point = scroll_settings_to_label(&mut test, "获取模型");
+    assert!(
+        !test
+            .matching_points(settings_window_id(), "仅保留 gpt-image")
+            .is_empty()
+    );
+    test.click_in(settings_window_id(), fetch_point);
+    for _ in 0..100 {
+        test.frame();
+        if !test.app.model_fetch_busy && !test.app.interface_models.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!test.app.model_fetch_busy);
+    assert_eq!(
+        test.app.interface_models,
+        vec!["gpt-image-1", "gpt-image-1-mini"],
+        "获取模型结果必须过滤文本模型并去重"
+    );
+
+    let request = request_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mock server received request");
+    server.join().unwrap();
+    assert!(request.starts_with("GET /v1/models "), "request={request}");
+    assert!(
+        request
+            .to_ascii_lowercase()
+            .contains("authorization: bearer sk-ui-fetch-secret")
+    );
+
+    // 协议切换后清空旧协议的模型选项，Gemini 只能手动维护模型。
+    let protocol_point = scroll_settings_to_label(&mut test, "新增接口协议选择");
+    test.click_in(settings_window_id(), protocol_point);
+    test.click_label(settings_window_id(), "Gemini 原生");
+    test.frame();
+    assert_eq!(test.app.interface_protocol, "gemini_native");
+    assert!(test.app.interface_models.is_empty());
+    let input_point = scroll_settings_to_label(&mut test, "新增接口模型输入");
+    assert!(
+        !test
+            .matching_points(settings_window_id(), "获取模型")
+            .iter()
+            .any(|(point, clickable)| *clickable && point.1 > 110.0 && point.1 < 650.0),
+        "Gemini 协议下不应显示获取模型按钮"
+    );
+    test.click_in(settings_window_id(), input_point);
+    test.type_in(settings_window_id(), "gemini-2.5-flash-image");
+    let add_point = scroll_settings_to_label(&mut test, "新增接口添加模型");
+    test.click_in(settings_window_id(), add_point);
+    assert_eq!(test.app.interface_models, vec!["gemini-2.5-flash-image"]);
+    assert!(test.app.interface_model.is_empty());
+}
+
+#[test]
+fn studio_model_dropdown_switches_models_and_normalizes_on_channel_change() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let main = cpui::Window::MAIN;
+    let channel_a = multi_model_channel(
+        "multi-a",
+        "接口A",
+        "openai_compatible",
+        &["gpt-image-1", "gpt-image-1.5"],
+    );
+    let channel_b = multi_model_channel(
+        "multi-b",
+        "接口B",
+        "gemini_native",
+        &["gemini-2.5-flash-image", "gemini-3-image"],
+    );
+    test.app.store.state.channels = vec![channel_a, channel_b];
+    test.app.channel = "接口A".into();
+    test.app.model = "gpt-image-1".into();
+    test.app.page = Page::Studio;
+    test.frame();
+
+    ensure_studio_label_visible(&mut test, "选择生图模型");
+    click_studio_label(&mut test, "选择生图模型");
+    assert!(!test.matching_points(main, "gpt-image-1.5").is_empty());
+    assert!(test.matching_points(main, "gemini-3-image").is_empty());
+    test.click_label(main, "gpt-image-1.5");
+    test.frame();
+    assert_eq!(test.app.model, "gpt-image-1.5");
+    assert_eq!(test.app.store.state.channels[0].model, "gpt-image-1.5");
+
+    ensure_studio_label_visible(&mut test, "选择生图接口");
+    click_studio_label(&mut test, "选择生图接口");
+    test.click_label(main, "接口B");
+    test.frame();
+    assert_eq!(test.app.channel, "接口B");
+    assert_eq!(test.app.model, "gemini-2.5-flash-image");
+
+    ensure_studio_label_visible(&mut test, "选择生图模型");
+    click_studio_label(&mut test, "选择生图模型");
+    assert!(!test.matching_points(main, "gemini-3-image").is_empty());
+    assert!(test.matching_points(main, "gpt-image-1.5").is_empty());
+    test.key_in(main, Key::Escape);
+
+    // 局部重绘可以选择任一接口下配置的模型，并定位到包含该模型的接口。
+    test.app.local_redraw_model = "gpt-image-1.5".into();
+    let target = test.app.local_redraw_target_channel().unwrap();
+    assert_eq!(target.id, "multi-a");
+    let redraw_models: Vec<String> = test
+        .app
+        .local_redraw_model_choices()
+        .into_iter()
+        .map(|(value, _)| value)
+        .collect();
+    assert!(redraw_models.contains(&"gpt-image-1.5".to_string()));
+    assert!(redraw_models.contains(&"gemini-3-image".to_string()));
+}
+
+#[test]
+fn removing_saved_channel_model_requires_confirmation_and_keeps_one_model() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let mut channel = multi_model_channel(
+        "remove-model-channel",
+        "模型确认接口",
+        "openai_compatible",
+        &["gpt-image-1", "gpt-image-1.5"],
+    );
+    channel.model = "gpt-image-1.5".into();
+    let channel_id = channel.id.clone();
+    test.app.store.state.channels = vec![channel];
+    test.app.channel = "模型确认接口".into();
+    test.app.model = "gpt-image-1.5".into();
+    test.app.settings_section = "接口".into();
+    test.app.show_settings = true;
+    for _ in 0..3 {
+        test.frame();
+    }
+
+    test.app.request_delete(DeleteTarget::ChannelModel {
+        channel_id: channel_id.clone(),
+        model: "gpt-image-1.5".into(),
+    });
+    assert_eq!(test.app.store.state.channels[0].models.len(), 2);
+    assert_eq!(test.app.confirm_parent, settings_window_id());
+    for _ in 0..3 {
+        test.frame();
+    }
+    let confirm_win = confirm_dialog_window_id();
+    assert!(test.is_open(confirm_win));
+    assert_eq!(
+        test.app.window_options(confirm_win).parent,
+        Some(settings_window_id())
+    );
+    assert_eq!(test.app.store.state.channels[0].models.len(), 2);
+
+    test.key_in(confirm_win, Key::Enter);
+    assert!(!test.is_open(confirm_win));
+    assert_eq!(test.app.store.state.channels[0].models, vec!["gpt-image-1"]);
+    assert_eq!(test.app.store.state.channels[0].model, "gpt-image-1");
+    assert_eq!(test.app.model, "gpt-image-1");
+
+    // 最后一个模型受保护，即使直接调用删除逻辑也不会清空。
+    test.app.delete_channel_model(&channel_id, "gpt-image-1");
+    assert_eq!(test.app.store.state.channels[0].models, vec!["gpt-image-1"]);
+}
+
+#[test]
+fn studio_flow_image_size_preserves_bitmap_aspect_ratio() {
+    let make_bitmap = |w: u32, h: u32| {
+        Bitmap::from_rgba(w, h, vec![200u8; (w * h * 4) as usize]).expect("bitmap")
+    };
+    for (bw, bh) in [(160u32, 90u32), (90, 160), (100, 100), (240, 80), (90, 210)] {
+        let bitmap = make_bitmap(bw, bh);
+        let (w, h) = studio_flow_image_size(&bitmap, 250.0, 920.0);
+        assert!(w > 0.0 && h > 0.0);
+        assert!(w <= 920.01, "width {w} must not exceed max_w");
+        let expected_ratio = bw as f32 / bh as f32;
+        assert!(
+            ((w / h) - expected_ratio).abs() < 0.002,
+            "aspect ratio mismatch for {bw}x{bh}: {w}x{h}"
+        );
+    }
+}
+
+#[test]
+fn studio_flow_results_wrap_by_aspect_and_hide_circled_notices() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let main = cpui::Window::MAIN;
+    let make_bitmap = |w: u32, h: u32, value: u8| {
+        Bitmap::from_rgba(w, h, vec![value; (w * h * 4) as usize]).expect("bitmap")
+    };
+    let bitmaps = vec![
+        make_bitmap(160, 90, 160),
+        make_bitmap(100, 100, 120),
+        make_bitmap(90, 160, 90),
+    ];
+    test.app.studio_paths = (0..bitmaps.len())
+        .map(|i| PathBuf::from(format!("/tmp/lumen-flow-test-{i}.png")))
+        .collect();
+    test.app.studio_bitmaps = bitmaps;
+    test.app.selected = 0;
+    test.app.page = Page::Studio;
+    test.app.studio_compare = false;
+    test.app.generation_status = Some("已通过测试接口生成并保存 3 张".into());
+    test.app.generated_notice = Some("结果已保存到本地资料库".into());
+    for _ in 0..4 {
+        test.frame();
+    }
+
+    assert!(
+        test.matching_points(main, "结果已保存到本地资料库")
+            .is_empty(),
+        "底部「结果已保存到本地资料库」提示应移除"
+    );
+    assert_eq!(
+        test.matching_points(main, "已通过测试接口生成并保存 3 张")
+            .len(),
+        1,
+        "左下角重复的生成状态提示应移除，仅保留结果区顶部状态"
+    );
+    let selected_line = format!(
+        "已选 A · {} · {}",
+        test.app.model,
+        size_display_text(&test.app.size)
+    );
+    assert!(!test.matching_points(main, &selected_line).is_empty());
+    assert!(!test.matching_points(main, "前往设置添加接口").is_empty());
+
+    let bounds_of_image = |label: &str| {
+        test.win_ctx(main)
+            .accessibility()
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some(label))
+            .and_then(|(_, node)| node.bounds())
+            .unwrap_or_else(|| panic!("未找到图片节点 {label}"))
+    };
+    let a = bounds_of_image("生成结果变体 A");
+    let b = bounds_of_image("生成结果变体 B");
+    let c = bounds_of_image("生成结果变体 C");
+    let size_of = |r: cpui::accesskit::Rect| ((r.x1 - r.x0) as f32, (r.y1 - r.y0) as f32);
+    let (aw, ah) = size_of(a);
+    let (bw, bh) = size_of(b);
+    let (cw, ch) = size_of(c);
+    assert!(
+        ((aw / ah) - (160.0 / 90.0)).abs() < 0.02,
+        "A ratio {aw}x{ah}"
+    );
+    assert!(((bw / bh) - 1.0).abs() < 0.02, "B ratio {bw}x{bh}");
+    assert!(
+        ((cw / ch) - (90.0 / 160.0)).abs() < 0.02,
+        "C ratio {cw}x{ch}"
+    );
+    assert!(cw < aw, "竖图卡片宽度应小于横图，不被固定网格拉伸");
+    assert!(
+        (a.y0 - b.y0).abs() < 4.0 && (a.y0 - c.y0).abs() < 4.0,
+        "三种宽度不同的图片应按流式布局排在同一行：a={a:?} b={b:?} c={c:?}"
+    );
+}
+
+#[test]
+fn storage_download_dir_parsing_and_path_expansion() {
+    let home = Path::new("/home/tester");
+    assert_eq!(
+        parse_xdg_download_dir(
+            "XDG_DESKTOP_DIR=\"$HOME/Desktop\"\nXDG_DOWNLOAD_DIR=\"$HOME/下载\"\n",
+            home
+        ),
+        Some(PathBuf::from("/home/tester/下载"))
+    );
+    assert_eq!(
+        parse_xdg_download_dir("XDG_DOWNLOAD_DIR=${HOME}/Custom", home),
+        Some(PathBuf::from("/home/tester/Custom"))
+    );
+    assert_eq!(
+        parse_xdg_download_dir(
+            "  XDG_DOWNLOAD_DIR = ignored\nXDG_DOWNLOAD_DIR=\"/mnt/data/Downloads/\"\n",
+            home
+        ),
+        Some(PathBuf::from("/mnt/data/Downloads"))
+    );
+    // XDG 规范中指向 $HOME 表示禁用该用户目录，相对路径也不合法，均应回退默认 Downloads。
+    assert_eq!(
+        parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOME/\"", home),
+        None
+    );
+    assert_eq!(
+        parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"Downloads\"", home),
+        None
+    );
+    assert_eq!(
+        parse_xdg_download_dir("XDG_DOWNLOAD_DIR=\"$HOMEBREW/dl\"", home),
+        None
+    );
+    assert_eq!(
+        expand_home_vars("$HOMEBREW/dl", home),
+        PathBuf::from("$HOMEBREW/dl")
+    );
+
+    assert_eq!(
+        expand_user_path("  \"~/Pictures/Lumen\"  "),
+        user_home_dir().join("Pictures/Lumen")
+    );
+    assert_eq!(expand_user_path("~"), user_home_dir());
+    assert!(expand_user_path("   ").as_os_str().is_empty());
+    assert_eq!(resolve_storage_dir(""), default_download_dir());
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let missing_home = Path::new("/tmp/lumen-nonexistent-home-for-xdg-test");
+        assert_eq!(
+            default_download_dir_with_home(missing_home),
+            missing_home.join("Downloads")
+        );
+    }
+}
+
+#[test]
+fn legacy_state_without_storage_dirs_defaults_to_downloads() {
+    let mut value = serde_json::to_value(AppState::default()).unwrap();
+    value.as_object_mut().unwrap().remove("text_to_image_dir");
+    value.as_object_mut().unwrap().remove("image_to_image_dir");
+    let restored: AppState = serde_json::from_value(value).unwrap();
+    assert!(restored.text_to_image_dir.is_empty());
+    assert!(restored.image_to_image_dir.is_empty());
+}
+
+#[test]
+fn storage_prepare_and_apply_validates_and_persists_dirs() {
+    let root = std::env::temp_dir().join(format!("lumen-storage-apply-{}", Uuid::new_v4()));
+    let mut app = Workbench::new(root.clone());
+
+    assert_eq!(app.text_to_image_storage_dir(), default_download_dir());
+    assert_eq!(app.image_to_image_storage_dir(), default_download_dir());
+
+    let t2i_dir = root.join("custom-t2i");
+    app.apply_storage_dir_input(false, &t2i_dir.to_string_lossy());
+    assert!(t2i_dir.is_dir());
+    assert_eq!(app.store.state.text_to_image_dir, t2i_dir.to_string_lossy());
+    assert_eq!(app.text_to_image_dir_input, t2i_dir.to_string_lossy());
+
+    let i2i_dir = root.join("custom-i2i");
+    app.apply_storage_dir_input(true, &format!("\"{}\"", i2i_dir.display()));
+    assert!(i2i_dir.is_dir());
+    assert_eq!(
+        app.store.state.image_to_image_dir,
+        i2i_dir.to_string_lossy()
+    );
+
+    // 持久化到 state.json 后重新加载依然保留自定义目录。
+    let reloaded = Store::load(root.clone());
+    assert_eq!(
+        resolve_storage_dir(&reloaded.state.text_to_image_dir),
+        t2i_dir
+    );
+    assert_eq!(
+        resolve_storage_dir(&reloaded.state.image_to_image_dir),
+        i2i_dir
+    );
+
+    // 父路径是普通文件时无法创建目录：设置失败且不破坏原配置。
+    let blocker = root.join("blocker-file");
+    fs::write(&blocker, b"file").unwrap();
+    app.apply_storage_dir_input(false, &blocker.join("sub").to_string_lossy());
+    assert_eq!(app.store.state.text_to_image_dir, t2i_dir.to_string_lossy());
+    assert!(
+        app.settings_notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("失败")
+    );
+
+    // 清空输入保存即恢复文生图默认，且不影响图生图自定义目录。
+    app.apply_storage_dir_input(false, "");
+    assert!(app.store.state.text_to_image_dir.is_empty());
+    assert_eq!(
+        app.text_to_image_dir_input,
+        default_download_dir().to_string_lossy()
+    );
+    assert_eq!(app.image_to_image_storage_dir(), i2i_dir);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn storage_test_png_bytes() -> Vec<u8> {
+    let bitmap = Bitmap::from_rgba(8, 6, vec![180; 8 * 6 * 4]).expect("test bitmap");
+    cpui::ClipboardImage::from_bitmap(&bitmap)
+        .map(|image| image.into_png())
+        .expect("encode png")
+}
+
+#[test]
+fn storage_apply_generation_writes_to_configured_dirs_and_falls_back() {
+    let root = std::env::temp_dir().join(format!("lumen-storage-gen-{}", Uuid::new_v4()));
+    let mut app = Workbench::new(root.clone());
+    let t2i_dir = root.join("out-t2i");
+    let i2i_dir = root.join("out-i2i");
+    app.apply_storage_dir_input(false, &t2i_dir.to_string_lossy());
+    app.apply_storage_dir_input(true, &i2i_dir.to_string_lossy());
+
+    let png = storage_test_png_bytes();
+    // 文生图结果落到文生图目录；即使结果返回时界面切到了图生图模式，outcome 记录的 save_dir 依然生效。
+    app.generation_mode = 1;
+    app.apply_generation(GenerationOutcome {
+        result: Ok(vec![api::ImageResult {
+            bytes: png.clone(),
+            mime_type: "image/png".into(),
+        }]),
+        prompt: "一只猫".into(),
+        provider: "测试接口".into(),
+        model: "gpt-image-test".into(),
+        quantity: 1,
+        save_dir: t2i_dir.clone(),
+    });
+    assert_eq!(app.studio_paths.len(), 1);
+    assert!(app.studio_paths[0].starts_with(&t2i_dir));
+    assert!(app.studio_paths[0].is_file());
+    assert_eq!(fs::read_dir(&i2i_dir).map(|it| it.count()).unwrap_or(0), 0);
+
+    // 图生图结果落到图生图目录。
+    app.apply_generation(GenerationOutcome {
+        result: Ok(vec![api::ImageResult {
+            bytes: png.clone(),
+            mime_type: "image/png".into(),
+        }]),
+        prompt: "换成夜景".into(),
+        provider: "测试接口".into(),
+        model: "gpt-image-test".into(),
+        quantity: 1,
+        save_dir: i2i_dir.clone(),
+    });
+    assert_eq!(app.studio_paths.len(), 1);
+    assert!(app.studio_paths[0].starts_with(&i2i_dir));
+    assert!(app.studio_paths[0].is_file());
+
+    // 历史记录仍通过 SQLite 找到绝对路径，资料库 load_assets 也通过 asset_order 找回外部目录图片。
+    assert_eq!(app.db.load_history("", "全部").len(), 2);
+    let reloaded_store = Store::load(root.clone());
+    let reloaded_assets = reloaded_store.load_assets();
+    assert!(
+        app.local_assets
+            .iter()
+            .filter(|p| p.starts_with(&t2i_dir) || p.starts_with(&i2i_dir))
+            .all(|p| reloaded_assets.contains(p))
+    );
+
+    // 自定义目录失效（被普通文件阻挡）时自动回退到原资料库 assets 目录，不丢已生成的图。
+    let blocker = root.join("dir-blocker");
+    fs::write(&blocker, b"file").unwrap();
+    let bad_dir = blocker.join("cannot-create");
+    let fallback_expected = app.current_assets_dir();
+    app.apply_generation(GenerationOutcome {
+        result: Ok(vec![api::ImageResult {
+            bytes: png,
+            mime_type: "image/png".into(),
+        }]),
+        prompt: "回退测试".into(),
+        provider: "测试接口".into(),
+        model: "gpt-image-test".into(),
+        quantity: 1,
+        save_dir: bad_dir,
+    });
+    assert_eq!(app.studio_paths.len(), 1);
+    assert!(app.studio_paths[0].starts_with(&fallback_expected));
+    assert!(app.studio_paths[0].is_file());
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn storage_settings_page_renders_and_supports_input_dialog_and_reset() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let win = settings_window_id();
+    test.app.show_settings = true;
+    for _ in 0..3 {
+        test.frame();
+    }
+    assert!(test.is_open(win));
+
+    test.click_label(win, "存储");
+    assert_eq!(test.app.settings_section, "存储");
+    for label in ["文生图保存位置", "图生图保存位置"] {
+        assert!(
+            !test.matching_points(win, label).is_empty(),
+            "存储设置页应展示 {label}"
+        );
+    }
+    assert!(
+        test.matching_points(win, "系统下载目录").is_empty(),
+        "不应展示系统下载目录信息行"
+    );
+
+    // 搜索「存储」直接定位到「存储」设置页。
+    test.app.settings_section = "接口".into();
+    test.app.settings_query = "存储".into();
+    for _ in 0..2 {
+        test.frame();
+    }
+    assert_eq!(test.app.settings_section, "存储");
+    test.app.settings_query.clear();
+    test.frame();
+
+    // 文生图：聚焦输入框 -> 全选 -> 输入新目录 -> 回车生效。
+    let t2i_target = test.app.store.root.join("ui-t2i");
+    test.click_label(win, "文生图存储位置路径输入");
+    test.key_in(win, Key::SelectAll);
+    test.type_in(win, &t2i_target.to_string_lossy());
+    test.key_in(win, Key::Enter);
+    assert_eq!(
+        test.app.store.state.text_to_image_dir,
+        t2i_target.to_string_lossy()
+    );
+    assert!(t2i_target.is_dir());
+
+    // 图生图：输入后未回车前不立即写入配置，点击出现的「保存」按钮后生效。
+    let i2i_target = test.app.store.root.join("ui-i2i");
+    test.click_label(win, "图生图存储位置路径输入");
+    test.key_in(win, Key::SelectAll);
+    test.type_in(win, &i2i_target.to_string_lossy());
+    assert!(
+        test.app.store.state.image_to_image_dir.is_empty(),
+        "仅输入未提交时不应写入存储配置"
+    );
+    assert!(!test.matching_points(win, "保存图生图存储位置").is_empty());
+    test.click_label(win, "保存图生图存储位置");
+    assert_eq!(
+        test.app.store.state.image_to_image_dir,
+        i2i_target.to_string_lossy()
+    );
+
+    // 原生文件夹选择器：选择图生图目录返回真实目录路径后立即应用。
+    let picked = test.app.store.root.join("picked-i2i");
+    fs::create_dir_all(&picked).unwrap();
+    test.click_label(win, "选择图生图存储位置");
+    test.complete_last_dialog(win, Some(picked.clone()));
+    assert_eq!(
+        test.app.store.state.image_to_image_dir,
+        picked.to_string_lossy()
+    );
+
+    // 系统无法打开文件夹选择器时给出错误提示且不破坏原配置。
+    test.click_label(win, "选择图生图存储位置");
+    test.complete_last_dialog(win, None);
+    assert_eq!(
+        test.app.store.state.image_to_image_dir,
+        picked.to_string_lossy()
+    );
+    assert!(
+        test.app
+            .settings_notice
+            .as_deref()
+            .unwrap_or_default()
+            .contains("失败")
+    );
+
+    // 不显示重置按钮；清空输入后回车即恢复默认下载目录。
+    assert!(
+        test.matching_points(win, "恢复文生图存储位置默认")
+            .is_empty()
+    );
+    test.click_label(win, "文生图存储位置路径输入");
+    test.key_in(win, Key::SelectAll);
+    test.key_in(win, Key::Backspace);
+    test.key_in(win, Key::Enter);
+    assert!(test.app.store.state.text_to_image_dir.is_empty());
+    assert_eq!(
+        test.app.text_to_image_dir_input,
+        default_download_dir().to_string_lossy()
+    );
+
+    // 无效输入报错且不覆盖已保存的图生图目录。
+    let blocker = test.app.store.root.join("ui-blocker");
+    fs::write(&blocker, b"file").unwrap();
+    test.app
+        .apply_storage_dir_input(true, &blocker.join("nested").to_string_lossy());
+    assert_eq!(
+        test.app.store.state.image_to_image_dir,
+        picked.to_string_lossy()
+    );
+
+    let root = test.app.store.root.clone();
+    let _ = fs::remove_dir_all(&root);
 }

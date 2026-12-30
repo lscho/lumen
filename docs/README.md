@@ -1,13 +1,6 @@
 # Lumen 项目文档
 
-本目录只保存 Lumen 自身的项目文档，按小节拆分为独立文件；`docs/cpui/` 是 CPUI 0.2.0 的本地离线文档与源码缓存，由 `python3 scripts/sync_cpui_docs.py` 生成，**不纳入 git 索引**。
-
-## 项目概览
-
-| 文档 | 说明 |
-| --- | --- |
-| [为什么选 Lumen](overview/why-lumen.md) | 纯 CPU UI、原生多窗口、本地优先与多协议通道 |
-| [后续方向](overview/roadmap.md) | 平台验证、服务商适配与画布体验演进 |
+本目录只保存 Lumen 自身的项目文档，按主题分类；项目概览见根目录 [README.md](../README.md)。`docs/cpui/` 是 CPUI 0.2.0 的本地离线文档与源码缓存，由 `python3 scripts/sync_cpui_docs.py` 生成，**不纳入 git 索引**。
 
 ## 功能特性
 
@@ -53,6 +46,7 @@
 
 ## 其他
 
+- [后续方向](overview/roadmap.md)
 - [贡献指南](contributing.md)
 - [开发规范与 CPUI 版本红线](../AGENTS.md)
 - [开源协议](../LICENSE)

@@ -6,7 +6,7 @@ mod updates;
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(test)))]
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -41,7 +41,11 @@ struct Channel {
     name: String,
     kind: String,
     base_url: String,
+    /// 当前/默认模型 ID；旧版本配置只有该字段，升级后继续作为默认模型使用。
     model: String,
+    /// 接口可用模型列表；生图面板从这里选择模型。
+    #[serde(default)]
+    models: Vec<String>,
     enabled: bool,
     #[serde(default)]
     protocol: String,
@@ -62,13 +66,64 @@ impl Channel {
         }
     }
 
+    fn available_models(&self) -> Vec<String> {
+        let models = sanitize_model_list(&self.models);
+        if models.is_empty() {
+            sanitize_model_list(std::slice::from_ref(&self.model))
+        } else {
+            models
+        }
+    }
+
+    fn default_model(&self) -> String {
+        let preferred = self.model.trim();
+        let models = self.available_models();
+        if !preferred.is_empty() && models.iter().any(|model| model == preferred) {
+            preferred.to_string()
+        } else {
+            models.into_iter().next().unwrap_or_default()
+        }
+    }
+
+    fn contains_model(&self, model: &str) -> bool {
+        let model = model.trim();
+        !model.is_empty() && self.available_models().iter().any(|item| item == model)
+    }
+
     /// 该接口支持的清晰度粒度，按 `1K → 2K → 4K → 8K` 顺序去重并保证非空。
     fn supported_granularities(&self) -> Vec<String> {
         sanitize_granularities(&self.granularities)
     }
 }
 
+fn sanitize_model_list(values: &[String]) -> Vec<String> {
+    let mut result: Vec<String> = Vec::new();
+    for value in values {
+        let value = value.trim();
+        if !value.is_empty() && !result.iter().any(|item| item == value) {
+            result.push(value.to_string());
+        }
+    }
+    result
+}
+
+fn merge_model_lists(existing: &[String], additions: &[String]) -> Vec<String> {
+    let mut merged = existing.to_vec();
+    merged.extend_from_slice(additions);
+    sanitize_model_list(&merged)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModelFetchTarget {
+    NewInterface,
+    Channel(String),
+}
+
+type ModelFetchResult = (ModelFetchTarget, Result<Vec<String>, String>);
+
 const GRANULARITY_OPTIONS: [&str; 4] = ["1K", "2K", "4K", "8K"];
+/// 设置页右侧输入/选择/粒度控件的统一宽度，保证同一列左右边缘对齐。
+const SETTINGS_CONTROL_WIDTH: f32 = 347.0;
 const RATIO_PRESETS: [&str; 9] = [
     "1:1", "3:4", "4:3", "9:16", "16:9", "2:3", "3:2", "21:9", "9:21",
 ];
@@ -161,6 +216,12 @@ struct AppState {
     canvas_projects: Vec<CanvasProjectEntry>,
     #[serde(default = "default_auto_check_update")]
     auto_check_update: bool,
+    /// 文生图默认保存目录；空字符串表示系统下载目录。
+    #[serde(default)]
+    text_to_image_dir: String,
+    /// 图生图（含局部重绘）默认保存目录；空字符串表示系统下载目录。
+    #[serde(default)]
+    image_to_image_dir: String,
 }
 
 fn default_auto_check_update() -> bool {
@@ -535,6 +596,8 @@ impl Default for AppState {
             asset_order: Vec::new(),
             canvas_projects: Vec::new(),
             auto_check_update: default_auto_check_update(),
+            text_to_image_dir: String::new(),
+            image_to_image_dir: String::new(),
         }
     }
 }
@@ -563,6 +626,10 @@ impl Store {
         {
             state.channels.clear();
             state.last_channel.clear();
+        }
+        for channel in &mut state.channels {
+            channel.models = channel.available_models();
+            channel.model = channel.default_model();
         }
         normalize_prompt_categories(&mut state);
         normalize_canvas_projects(&mut state);
@@ -691,6 +758,186 @@ fn app_data_dir() -> PathBuf {
     }
 }
 
+/// 当前用户主目录（优先标准库 `std::env::home_dir`，回退 HOME 环境变量）。
+fn user_home_dir() -> PathBuf {
+    std::env::home_dir()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// 展开 `$HOME`、`${HOME}` 为指定主目录；仅当变量后是路径分隔符或字符串末尾时才替换，避免误伤 `$HOMEBREW` 之类名称。
+fn expand_home_vars(value: &str, home: &Path) -> PathBuf {
+    let home_str = home.to_string_lossy();
+    for prefix in ["${HOME}", "$HOME"] {
+        if let Some(rest) = value.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\'))
+        {
+            return PathBuf::from(format!("{home_str}{rest}"));
+        }
+    }
+    PathBuf::from(value)
+}
+
+/// 解析 Linux `user-dirs.dirs` 中的 `XDG_DOWNLOAD_DIR`；未配置、相对路径或指向家目录（禁用）时返回 None。
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn parse_xdg_download_dir(config: &str, home: &Path) -> Option<PathBuf> {
+    for line in config.lines() {
+        let line = line.trim();
+        let Some(value) = line.strip_prefix("XDG_DOWNLOAD_DIR=") else {
+            continue;
+        };
+        let value = value.trim();
+        let value = value
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .or_else(|| {
+                value
+                    .strip_prefix('\'')
+                    .and_then(|rest| rest.strip_suffix('\''))
+            })
+            .unwrap_or(value)
+            .trim();
+        if value.is_empty() {
+            continue;
+        }
+        let unescaped = value.replace("\\$HOME", "$HOME");
+        let dir = expand_home_vars(&unescaped, home);
+        if dir.is_absolute() && dir != home {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_download_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath};
+
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // dwflags = 0 (KF_FLAG_DEFAULT)，htoken = NULL 使用当前用户。
+    let hr =
+        unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, 0, std::ptr::null_mut(), &mut raw) };
+    if raw.is_null() {
+        return None;
+    }
+    let path = if hr < 0 {
+        None
+    } else {
+        unsafe {
+            let mut len = 0usize;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            Some(PathBuf::from(std::ffi::OsString::from_wide(
+                std::slice::from_raw_parts(raw, len),
+            )))
+        }
+    };
+    unsafe { CoTaskMemFree(raw as *const core::ffi::c_void) };
+    path.filter(|dir| !dir.as_os_str().is_empty())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn windows_download_dir() -> Option<PathBuf> {
+    None
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn xdg_download_dir(home: &Path) -> Option<PathBuf> {
+    let config_file = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .map(|dir| dir.join("user-dirs.dirs"))
+        .unwrap_or_else(|| home.join(".config/user-dirs.dirs"));
+    fs::read_to_string(config_file)
+        .ok()
+        .and_then(|content| parse_xdg_download_dir(&content, home))
+}
+
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+fn xdg_download_dir(_home: &Path) -> Option<PathBuf> {
+    None
+}
+
+fn default_download_dir() -> PathBuf {
+    default_download_dir_with_home(&user_home_dir())
+}
+
+/// 系统下载目录：Windows 走已知文件夹 API，Linux 走 XDG user-dirs，macOS 为 `~/Downloads`。
+fn default_download_dir_with_home(home: &Path) -> PathBuf {
+    windows_download_dir()
+        .or_else(|| xdg_download_dir(home))
+        .unwrap_or_else(|| home.join("Downloads"))
+}
+
+/// 展开用户输入路径中的首尾引号、`~`/`~/`/`~\` 和 `$HOME`，返回 PathBuf（空输入返回空 PathBuf）。
+fn expand_user_path(input: &str) -> PathBuf {
+    let trimmed = input.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|rest| rest.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+        .trim();
+    if unquoted.is_empty() {
+        return PathBuf::new();
+    }
+    if unquoted == "~" {
+        return user_home_dir();
+    }
+    if let Some(rest) = unquoted
+        .strip_prefix("~/")
+        .or_else(|| unquoted.strip_prefix("~\\"))
+    {
+        return user_home_dir().join(rest);
+    }
+    expand_home_vars(unquoted, &user_home_dir())
+}
+
+/// 将配置值解析为实际生效的存储目录；空配置回退到系统默认下载目录。
+fn resolve_storage_dir(configured: &str) -> PathBuf {
+    let dir = expand_user_path(configured);
+    if dir.as_os_str().is_empty() {
+        default_download_dir()
+    } else {
+        dir
+    }
+}
+
+/// 校验并准备存储目录：自动创建缺失目录、确认是文件夹并探测可写性，避免生成完大图才发现写不进去。
+fn prepare_storage_dir(raw: &str) -> Result<PathBuf, String> {
+    let dir = resolve_storage_dir(raw);
+    if dir.as_os_str().is_empty() {
+        return Err("保存位置设置失败：目录不能为空".into());
+    }
+    fs::create_dir_all(&dir).map_err(|error| {
+        format!(
+            "保存位置设置失败：无法创建目录 {}（{error}）",
+            dir.display()
+        )
+    })?;
+    if !dir.is_dir() {
+        return Err(format!(
+            "保存位置设置失败：所选路径不是文件夹（{}）",
+            dir.display()
+        ));
+    }
+    let probe = dir.join(format!(".lumen-write-probe-{}", Uuid::new_v4().simple()));
+    match fs::write(&probe, b"probe") {
+        Ok(()) => {
+            let _ = fs::remove_file(&probe);
+            Ok(dir)
+        }
+        Err(error) => Err(format!("保存位置设置失败：目录不可写（{error}）")),
+    }
+}
+
 fn decode_bitmap(bytes: &[u8], mime_type: &str) -> Option<Bitmap> {
     if mime_type.contains("jpeg") {
         Bitmap::from_jpeg(bytes).ok()
@@ -719,13 +966,54 @@ fn load_bitmap_from_path(path: &Path) -> Option<Bitmap> {
 
 struct CredentialStore;
 
+#[cfg(test)]
+fn test_credential_store() -> &'static std::sync::Mutex<std::collections::HashMap<String, String>> {
+    static STORE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, String>>> =
+        std::sync::OnceLock::new();
+    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 impl CredentialStore {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(all(not(test), any(target_os = "macos", target_os = "windows")))]
     fn service(channel_id: &str) -> String {
         format!("ai.lumen.workbench/{channel_id}")
     }
 
     fn get(channel_id: &str) -> Option<String> {
+        #[cfg(test)]
+        {
+            test_credential_store()
+                .lock()
+                .ok()?
+                .get(channel_id)
+                .cloned()
+        }
+        #[cfg(not(test))]
+        {
+            Self::get_platform(channel_id)
+        }
+    }
+
+    fn set(channel_id: &str, secret: &str) -> Result<(), String> {
+        if secret.trim().is_empty() {
+            return Err("密钥不能为空".into());
+        }
+        #[cfg(test)]
+        {
+            test_credential_store()
+                .lock()
+                .map_err(|_| "测试凭据存储不可用".to_string())?
+                .insert(channel_id.to_string(), secret.trim().to_string());
+            Ok(())
+        }
+        #[cfg(not(test))]
+        {
+            Self::set_platform(channel_id, secret)
+        }
+    }
+
+    #[cfg(not(test))]
+    fn get_platform(channel_id: &str) -> Option<String> {
         #[cfg(target_os = "macos")]
         {
             let command_name = format!(
@@ -761,10 +1049,8 @@ impl CredentialStore {
         }
     }
 
-    fn set(channel_id: &str, secret: &str) -> Result<(), String> {
-        if secret.trim().is_empty() {
-            return Err("密钥不能为空".into());
-        }
+    #[cfg(not(test))]
+    fn set_platform(channel_id: &str, secret: &str) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         {
             let command_name = format!(
@@ -803,7 +1089,7 @@ impl CredentialStore {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(all(target_os = "windows", not(test)))]
 mod windows_credentials {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
@@ -1111,6 +1397,8 @@ struct GenerationOutcome {
     provider: String,
     model: String,
     quantity: usize,
+    /// 发起生成时确定的保存目录（避免生成途中用户切换模式或改设置导致存错目录）。
+    save_dir: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1478,8 +1766,12 @@ fn settings_button_theme(base: Theme) -> Theme {
 
 fn settings_notice_color(note: &str) -> Color {
     if note.contains("失败")
+        || note.contains("请先")
         || note.contains("请填写")
+        || note.contains("请至少")
+        || note.contains("请输入")
         || note.contains("已经存在")
+        || note.contains("未发现")
         || note.contains("中断")
     {
         WARNING_COLOR
@@ -1583,6 +1875,7 @@ enum DeleteTarget {
     Category(String),
     Template(String),
     Channel(String),
+    ChannelModel { channel_id: String, model: String },
     CanvasSelection,
 }
 
@@ -1770,34 +2063,205 @@ fn ratio_card(
 /// 设置页「支持粒度」勾选色块行，返回本次点击的粒度值（1K/2K/4K/8K）。
 fn settings_granularity_chips(ui: &mut Ui<'_>, selected: &[String]) -> Option<String> {
     let mut clicked = None;
-    ui.row().w_fill().gap(6).items_center().children(|ui| {
-        for option in GRANULARITY_OPTIONS {
-            let active = selected.iter().any(|value| value == option);
-            let mut chip_theme = ui.theme();
-            chip_theme.radius = 7.0;
-            chip_theme.control_height = 32.0;
-            chip_theme.font_size = 13.0;
-            chip_theme.secondary = ACCENT_DARK;
-            chip_theme.secondary_foreground = ACCENT;
-            chip_theme.surface = PANEL;
-            chip_theme.border_strong = BORDER;
-            chip_theme.foreground = SUBTEXT;
-            if ui.with_theme(chip_theme, |ui| {
-                ui.button(option)
-                    .variant(if active {
-                        cpui::ButtonVariant::Secondary
-                    } else {
-                        cpui::ButtonVariant::Outline
-                    })
-                    .aria_label(format!("支持粒度 {option}"))
-                    .w(54)
-                    .clicked()
-            }) {
-                clicked = Some(option.to_string());
+    ui.column().w(SETTINGS_CONTROL_WIDTH).children(|ui| {
+        ui.grid_cols(4).w_fill().gap(6).children(|ui| {
+            for option in GRANULARITY_OPTIONS {
+                let active = selected.iter().any(|value| value == option);
+                let mut chip_theme = ui.theme();
+                chip_theme.radius = 7.0;
+                chip_theme.control_height = 32.0;
+                chip_theme.font_size = 13.0;
+                chip_theme.secondary = ACCENT_DARK;
+                chip_theme.secondary_foreground = ACCENT;
+                chip_theme.surface = PANEL;
+                chip_theme.border_strong = BORDER;
+                chip_theme.foreground = SUBTEXT;
+                if ui.with_theme(chip_theme, |ui| {
+                    ui.button(option)
+                        .variant(if active {
+                            cpui::ButtonVariant::Secondary
+                        } else {
+                            cpui::ButtonVariant::Outline
+                        })
+                        .aria_label(format!("支持粒度 {option}"))
+                        .w_fill()
+                        .clicked()
+                }) {
+                    clicked = Some(option.to_string());
+                }
             }
-        }
+        });
     });
     clicked
+}
+
+struct ModelEditorConfig<'a> {
+    id_prefix: &'a str,
+    fetch_aria_label: &'a str,
+    control_theme: Theme,
+    btn_theme: Theme,
+    show_fetch: bool,
+    protect_last: bool,
+    fetch_busy: bool,
+    this_fetch_busy: bool,
+}
+
+#[derive(Default)]
+struct ModelEditorResult {
+    added: Vec<String>,
+    removed: Vec<String>,
+    add_requested: bool,
+    fetch_requested: bool,
+}
+
+fn settings_model_editor(
+    ui: &mut Ui<'_>,
+    selected: &mut Vec<String>,
+    candidates: &mut Vec<String>,
+    manual_input: &mut String,
+    config: ModelEditorConfig<'_>,
+) -> ModelEditorResult {
+    *candidates = merge_model_lists(candidates, selected);
+    let option_pairs: Vec<(String, String)> = candidates
+        .iter()
+        .map(|model| (model.clone(), model.clone()))
+        .collect();
+    let previous = selected.clone();
+    let protected = if config.protect_last && selected.len() <= 1 {
+        selected.clone()
+    } else {
+        Vec::new()
+    };
+    let mut result = ModelEditorResult::default();
+
+    ui.column().w(SETTINGS_CONTROL_WIDTH).gap(7).children(|ui| {
+        ui.with_theme(config.control_theme, |ui| {
+            ui.multi_combobox(selected, &option_pairs)
+                .placeholder("选择或取消模型")
+                .disabled_options(&protected)
+                .w_fill()
+                .aria_label(format!("{}模型多选", config.id_prefix))
+                .response();
+        });
+        result.added = selected
+            .iter()
+            .filter(|model| !previous.contains(*model))
+            .cloned()
+            .collect();
+        result.removed = previous
+            .iter()
+            .filter(|model| !selected.contains(*model))
+            .cloned()
+            .collect();
+
+        ui.row().w_fill().gap(6).items_center().children(|ui| {
+            let input_response = ui.with_theme(config.control_theme, |ui| {
+                ui.text_input(manual_input)
+                    .placeholder("输入模型 ID")
+                    .aria_label(format!("{}模型输入", config.id_prefix))
+                    .w_fill()
+                    .response()
+            });
+            result.add_requested = input_response.submitted();
+            if ui.with_theme(config.btn_theme, |ui| {
+                ui.button("添加")
+                    .icon(IconName::Plus)
+                    .variant(cpui::ButtonVariant::Secondary)
+                    .small()
+                    .aria_label(format!("{}添加模型", config.id_prefix))
+                    .clicked()
+            }) {
+                result.add_requested = true;
+            }
+        });
+
+        if config.show_fetch {
+            ui.row().w_fill().gap(8).items_center().children(|ui| {
+                if ui.with_theme(config.btn_theme, |ui| {
+                    ui.button("获取模型")
+                        .icon(IconName::Refresh)
+                        .variant(cpui::ButtonVariant::Secondary)
+                        .small()
+                        .loading(config.this_fetch_busy)
+                        .disabled(config.fetch_busy && !config.this_fetch_busy)
+                        .aria_label(config.fetch_aria_label)
+                        .clicked()
+                }) {
+                    result.fetch_requested = true;
+                }
+                ui.text("仅保留 gpt-image")
+                    .text_size(11)
+                    .text_color(SUBTEXT)
+                    .line_clamp(1);
+            });
+        }
+    });
+
+    result
+}
+
+struct StorageEditorConfig<'a> {
+    aria_prefix: &'a str,
+    placeholder: &'a str,
+    control_theme: Theme,
+    btn_theme: Theme,
+    dirty: bool,
+}
+
+#[derive(Default)]
+struct StorageEditorResult {
+    apply_value: Option<String>,
+    pick_requested: bool,
+}
+
+/// 设置页「存储」行右侧目录编辑器：路径输入框（回车生效）+ 按需「保存」+ 纯图标「选择」目录按钮。
+fn settings_storage_editor(
+    ui: &mut Ui<'_>,
+    input: &mut String,
+    config: StorageEditorConfig<'_>,
+) -> StorageEditorResult {
+    let mut result = StorageEditorResult::default();
+    ui.row()
+        .w(SETTINGS_CONTROL_WIDTH)
+        .gap(6)
+        .items_center()
+        .children(|ui| {
+            let response = ui.with_theme(config.control_theme, |ui| {
+                ui.text_input(input)
+                    .placeholder(config.placeholder)
+                    .aria_label(format!("{}路径输入", config.aria_prefix))
+                    .w_fill()
+                    .response()
+            });
+            if response.submitted() {
+                result.apply_value = Some(input.clone());
+            }
+            if config.dirty
+                && ui.with_theme(config.btn_theme, |ui| {
+                    ui.button("保存")
+                        .icon(IconName::Check)
+                        .variant(cpui::ButtonVariant::Secondary)
+                        .small()
+                        .aria_label(format!("保存{}", config.aria_prefix))
+                        .clicked()
+                })
+            {
+                result.apply_value = Some(input.clone());
+            }
+            if ui.with_theme(config.btn_theme, |ui| {
+                ui.button("选择目录")
+                    .icon(IconName::FolderOpen)
+                    .icon_only()
+                    .variant(cpui::ButtonVariant::Secondary)
+                    .small()
+                    .tooltip("选择保存目录")
+                    .aria_label(format!("选择{}", config.aria_prefix))
+                    .clicked()
+            }) {
+                result.pick_requested = true;
+            }
+        });
+    result
 }
 
 /// 切换勾选列表中的某个粒度；至少保留一项，结果按 1K→8K 顺序去重排列。
@@ -1846,6 +2310,111 @@ fn fit_image_size(bitmap: &Bitmap, max_w: f32, max_h: f32) -> (f32, f32) {
     }
     let scale = (max_w / bw as f32).min(max_h / bh as f32);
     ((bw as f32 * scale).max(1.0), (bh as f32 * scale).max(1.0))
+}
+
+/// 流式结果项尺寸：以目标高度为基准，按图片原始宽高比推出宽度，超宽/极窄图也等比约束。
+fn studio_flow_image_size(bitmap: &Bitmap, target_h: f32, max_w: f32) -> (f32, f32) {
+    let (bw, bh) = bitmap.size();
+    if bw == 0 || bh == 0 {
+        return (target_h.max(1.0), target_h.max(1.0));
+    }
+    let safe_max_w = max_w.max(1.0);
+    let min_w = 120.0_f32.min(safe_max_w);
+    let ratio = bw as f32 / bh as f32;
+    let width = (target_h.max(1.0) * ratio).clamp(min_w, safe_max_w);
+    (width, width / ratio)
+}
+
+struct StudioCardSpec {
+    tag: String,
+    selected: bool,
+    image_w: f32,
+    image_h: f32,
+    card_width: Sizing,
+    btn_theme: Theme,
+}
+
+#[derive(Default)]
+struct StudioCardAction {
+    clicked: bool,
+    preview: bool,
+    reference: bool,
+}
+
+fn draw_studio_card(ui: &mut Ui<'_>, image: &Bitmap, spec: StudioCardSpec) -> StudioCardAction {
+    let mut action = StudioCardAction::default();
+    let card = ui
+        .column()
+        .w(spec.card_width)
+        .gap(10)
+        .p(10)
+        .rounded(12)
+        .bg(SURFACE);
+    let card = if spec.selected {
+        card.border(2, ACCENT)
+    } else {
+        card.border(1, BORDER)
+    };
+    let (_, response) = card.children_with_response(|ui| {
+        ui.column()
+            .w_fill()
+            .h(spec.image_h)
+            .rounded(8)
+            .bg(Color::hex(0x0E0F12))
+            .items_center()
+            .justify_center()
+            .children(|ui| {
+                ui.image(image)
+                    .size(spec.image_w, spec.image_h)
+                    .alt(format!("生成结果变体 {}", spec.tag));
+            });
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
+            ui.row()
+                .size(24, 24)
+                .rounded(6)
+                .justify_center()
+                .items_center()
+                .bg(if spec.selected { ACCENT } else { MUTED })
+                .children(|ui| {
+                    ui.text(&spec.tag)
+                        .font_semibold()
+                        .text_size(12)
+                        .text_color(if spec.selected {
+                            Color::hex(0x201C3B)
+                        } else {
+                            TEXT
+                        });
+                });
+            ui.text(if spec.selected { "已选" } else { "变体" })
+                .text_size(13)
+                .text_color(if spec.selected { ACCENT } else { SUBTEXT });
+            ui.spacer();
+            if ui.with_theme(spec.btn_theme, |ui| {
+                ui.button("预览大图")
+                    .icon(IconName::Eye)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("查看原图")
+                    .clicked()
+            }) {
+                action.preview = true;
+            }
+            if ui.with_theme(spec.btn_theme, |ui| {
+                ui.button("作参考图")
+                    .icon(IconName::Image)
+                    .icon_only()
+                    .ghost()
+                    .small()
+                    .tooltip("设为参考图继续创作")
+                    .clicked()
+            }) {
+                action.reference = true;
+            }
+        });
+    });
+    action.clicked = response.clicked();
+    action
 }
 
 /// 把 RFC3339 时间格式化为本地 `MM-DD HH:mm`，解析失败时退回前 16 个字符。
@@ -2212,9 +2781,15 @@ struct Workbench {
     settings_query: String,
     interface_name: String,
     interface_url: String,
+    interface_key: String,
     interface_model: String,
+    interface_models: Vec<String>,
+    interface_model_options: Vec<String>,
     interface_protocol: String,
     interface_granularities: Vec<String>,
+    channel_model_inputs: std::collections::HashMap<String, String>,
+    text_to_image_dir_input: String,
+    image_to_image_dir_input: String,
     show_template: bool,
     show_prompt_editor: bool,
     editing_template: Option<usize>,
@@ -2294,6 +2869,9 @@ struct Workbench {
     settings_notice: Option<String>,
     connection_rx: Option<Receiver<(String, Result<(), String>)>>,
     connection_busy: bool,
+    model_fetch_rx: Option<Receiver<ModelFetchResult>>,
+    model_fetch_busy: bool,
+    model_fetch_target: Option<ModelFetchTarget>,
     auto_check_update: bool,
     update_state: updates::UpdateState,
     update_waker_set: bool,
@@ -2346,6 +2924,12 @@ impl Workbench {
         } else {
             state.last_aspect_ratio.clone()
         };
+        let text_to_image_dir_input = resolve_storage_dir(&state.text_to_image_dir)
+            .to_string_lossy()
+            .into_owned();
+        let image_to_image_dir_input = resolve_storage_dir(&state.image_to_image_dir)
+            .to_string_lossy()
+            .into_owned();
         let mut workbench = Self {
             page: Page::Studio,
             prompt: state.last_prompt.clone(),
@@ -2402,9 +2986,15 @@ impl Workbench {
             settings_query: String::new(),
             interface_name: String::new(),
             interface_url: String::new(),
+            interface_key: String::new(),
             interface_model: String::new(),
+            interface_models: Vec::new(),
+            interface_model_options: Vec::new(),
             interface_protocol: "openai_compatible".into(),
             interface_granularities: default_interface_granularities("openai_compatible"),
+            channel_model_inputs: std::collections::HashMap::new(),
+            text_to_image_dir_input,
+            image_to_image_dir_input,
             show_template: false,
             show_prompt_editor: false,
             editing_template: None,
@@ -2484,6 +3074,9 @@ impl Workbench {
             settings_notice: None,
             connection_rx: None,
             connection_busy: false,
+            model_fetch_rx: None,
+            model_fetch_busy: false,
+            model_fetch_target: None,
             auto_check_update: state.auto_check_update,
             update_state: updates::state(),
             update_waker_set: false,
@@ -2491,6 +3084,7 @@ impl Workbench {
             store,
             db,
         };
+        workbench.normalize_model_for_channel();
         workbench.normalize_resolution_for_channel();
         workbench.init_studio_batch();
         workbench.save();
@@ -2777,6 +3371,63 @@ impl Workbench {
             .as_ref()
             .map(|project| project.dir.join("assets"))
             .unwrap_or_else(|| self.store.root.join("assets"))
+    }
+
+    fn text_to_image_storage_dir(&self) -> PathBuf {
+        resolve_storage_dir(&self.store.state.text_to_image_dir)
+    }
+
+    fn image_to_image_storage_dir(&self) -> PathBuf {
+        resolve_storage_dir(&self.store.state.image_to_image_dir)
+    }
+
+    fn sync_storage_dir_inputs(&mut self) {
+        self.text_to_image_dir_input = self
+            .text_to_image_storage_dir()
+            .to_string_lossy()
+            .into_owned();
+        self.image_to_image_dir_input = self
+            .image_to_image_storage_dir()
+            .to_string_lossy()
+            .into_owned();
+    }
+
+    /// 应用文生图（is_img2img=false）或图生图（is_img2img=true）的保存目录输入；空输入恢复默认下载目录。
+    fn apply_storage_dir_input(&mut self, is_img2img: bool, raw: &str) {
+        match prepare_storage_dir(raw) {
+            Ok(dir) => {
+                let default_dir = default_download_dir();
+                let canonical_dir = dir.canonicalize().ok();
+                let same_as_default = dir == default_dir
+                    || (canonical_dir.is_some()
+                        && canonical_dir == default_dir.canonicalize().ok());
+                let configured = if same_as_default {
+                    String::new()
+                } else {
+                    dir.to_string_lossy().into_owned()
+                };
+                let label = if is_img2img { "图生图" } else { "文生图" };
+                if is_img2img {
+                    self.store.state.image_to_image_dir = configured;
+                } else {
+                    self.store.state.text_to_image_dir = configured;
+                }
+                self.sync_storage_dir_inputs();
+                self.settings_notice = Some(format!(
+                    "已更新{label}保存位置：{}",
+                    if is_img2img {
+                        self.image_to_image_storage_dir()
+                    } else {
+                        self.text_to_image_storage_dir()
+                    }
+                    .display()
+                ));
+                self.save();
+            }
+            Err(error) => {
+                self.settings_notice = Some(error);
+            }
+        }
     }
 
     fn open_project_form(&mut self, mode: ProjectFormMode) {
@@ -3634,7 +4285,6 @@ impl Workbench {
         let busy = self.generation_busy;
         let compare_mode = self.studio_compare;
         let status_note = self.generation_status.clone();
-        let notice = self.generated_notice.clone();
         let model_name = self.model.clone();
         let size_label = size_display_text(&self.size);
 
@@ -3733,102 +4383,94 @@ impl Workbench {
                         }
                     });
 
-                let max_cols = count.clamp(1, if compare_mode { 4 } else { 2 });
+                let max_cols = count.clamp(1, 4);
                 let win_w = ui.window_size().0;
-                let col_w = (win_w - 360.0 - 48.0 - (max_cols.saturating_sub(1)) as f32 * 14.0)
-                    / max_cols as f32;
-                let img_box_w = (col_w - 24.0).max(120.0);
-                let img_h: f32 = if max_cols >= 4 { 200.0 } else { 210.0 };
+                let flow_content_w = (win_w - 360.0 - 48.0 - 20.0).max(240.0);
+                let flow_img_max_w = (flow_content_w - 28.0).max(160.0);
+                let col_w =
+                    (flow_content_w - (max_cols.saturating_sub(1)) as f32 * 14.0) / max_cols as f32;
+                let img_box_w = (col_w - 22.0).max(120.0);
 
                 if has_results {
-                    ui.scroll().w_fill().h_fill().px(24).pb(16).children(|ui| {
-                        ui.grid_cols(max_cols as u32)
-                            .w_fill()
-                            .gap(14)
-                            .children(|ui| {
-                                for (idx, image) in bitmaps.iter().take(count).enumerate() {
-                                    let selected = idx == selected_idx;
-                                    let tag = if idx < 10 {
-                                        ((b'A' + idx as u8) as char).to_string()
-                                    } else {
-                                        (idx + 1).to_string()
-                                    };
-                                    let (dw, dh) = fit_image_size(image, img_box_w, img_h);
-                                    let card =
-                                        ui.column().w_fill().gap(10).p(12).rounded(12).bg(SURFACE);
-                                    let card = if selected {
-                                        card.border(2, ACCENT)
-                                    } else {
-                                        card.border(1, BORDER)
-                                    };
-                                    let (_, response) = card.children_with_response(|ui| {
-                                        ui.column()
-                                            .w_fill()
-                                            .h(img_h)
-                                            .rounded(8)
-                                            .bg(Color::hex(0x0E0F12))
-                                            .items_center()
-                                            .justify_center()
-                                            .children(|ui| {
-                                                ui.image(image)
-                                                    .size(dw, dh)
-                                                    .alt(format!("生成结果变体 {tag}"));
-                                            });
-                                        ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                            ui.row()
-                                                .size(24, 24)
-                                                .rounded(6)
-                                                .justify_center()
-                                                .items_center()
-                                                .bg(if selected { ACCENT } else { MUTED })
-                                                .children(|ui| {
-                                                    ui.text(&tag)
-                                                        .font_semibold()
-                                                        .text_size(12)
-                                                        .text_color(if selected {
-                                                            Color::hex(0x201C3B)
-                                                        } else {
-                                                            TEXT
-                                                        });
-                                                });
-                                            ui.text(if selected { "已选" } else { "变体" })
-                                                .text_size(13)
-                                                .text_color(if selected {
-                                                    ACCENT
-                                                } else {
-                                                    SUBTEXT
-                                                });
-                                            ui.spacer();
-                                            if ui.with_theme(btn_theme, |ui| {
-                                                ui.button("预览大图")
-                                                    .icon(IconName::Eye)
-                                                    .icon_only()
-                                                    .ghost()
-                                                    .small()
-                                                    .tooltip("查看原图")
-                                                    .clicked()
-                                            }) {
-                                                preview_idx = Some(idx);
-                                            }
-                                            if ui.with_theme(btn_theme, |ui| {
-                                                ui.button("作参考图")
-                                                    .icon(IconName::Image)
-                                                    .icon_only()
-                                                    .ghost()
-                                                    .small()
-                                                    .tooltip("设为参考图继续创作")
-                                                    .clicked()
-                                            }) {
-                                                ref_idx = Some(idx);
-                                            }
-                                        });
-                                    });
-                                    if response.clicked() {
-                                        choose_idx = Some(idx);
+                    if compare_mode {
+                        let img_h: f32 = 210.0;
+                        ui.scroll().w_fill().h_fill().px(24).pb(16).children(|ui| {
+                            ui.grid_cols(max_cols as u32)
+                                .w_fill()
+                                .gap(14)
+                                .children(|ui| {
+                                    for (idx, image) in bitmaps.iter().take(count).enumerate() {
+                                        let tag = if idx < 10 {
+                                            ((b'A' + idx as u8) as char).to_string()
+                                        } else {
+                                            (idx + 1).to_string()
+                                        };
+                                        let (dw, dh) = fit_image_size(image, img_box_w, img_h);
+                                        let action = draw_studio_card(
+                                            ui,
+                                            image,
+                                            StudioCardSpec {
+                                                tag,
+                                                selected: idx == selected_idx,
+                                                image_w: dw,
+                                                image_h: dh,
+                                                card_width: Sizing::FILL,
+                                                btn_theme,
+                                            },
+                                        );
+                                        if action.preview {
+                                            preview_idx = Some(idx);
+                                        }
+                                        if action.reference {
+                                            ref_idx = Some(idx);
+                                        }
+                                        if action.clicked {
+                                            choose_idx = Some(idx);
+                                        }
                                     }
-                                }
-                            });
-                    });
+                                });
+                        });
+                    } else {
+                        ui.scroll().w_fill().h_fill().px(24).pb(16).children(|ui| {
+                            ui.flow()
+                                .w_fill()
+                                .items_start()
+                                .gap_x(14)
+                                .gap_y(16)
+                                .children(|ui| {
+                                    for (idx, image) in bitmaps.iter().take(count).enumerate() {
+                                        let tag = if idx < 10 {
+                                            ((b'A' + idx as u8) as char).to_string()
+                                        } else {
+                                            (idx + 1).to_string()
+                                        };
+                                        let (dw, dh) =
+                                            studio_flow_image_size(image, 260.0, flow_img_max_w);
+                                        let action = draw_studio_card(
+                                            ui,
+                                            image,
+                                            StudioCardSpec {
+                                                tag,
+                                                selected: idx == selected_idx,
+                                                image_w: dw,
+                                                image_h: dh,
+                                                card_width: Sizing::Fixed(dw + 28.0),
+                                                btn_theme,
+                                            },
+                                        );
+                                        if action.preview {
+                                            preview_idx = Some(idx);
+                                        }
+                                        if action.reference {
+                                            ref_idx = Some(idx);
+                                        }
+                                        if action.clicked {
+                                            choose_idx = Some(idx);
+                                        }
+                                    }
+                                });
+                        });
+                    }
                 } else {
                     ui.column().w_fill().h_fill().px(24).pb(16).children(|ui| {
                         ui.column()
@@ -3857,20 +4499,16 @@ impl Workbench {
                 if has_results {
                     ui.column().w_fill().px(24).py(14).children(|ui| {
                         ui.row().w_fill().items_center().gap(12).children(|ui| {
-                            ui.column().w_fill().gap(3).children(|ui| {
-                                let tag = if selected_idx < 10 {
-                                    ((b'A' + selected_idx as u8) as char).to_string()
-                                } else {
-                                    (selected_idx + 1).to_string()
-                                };
-                                ui.text(format!("已选 {tag} · {model_name} · {size_label}"))
-                                    .text_size(13)
-                                    .text_color(SUBTEXT)
-                                    .line_clamp(1);
-                                if let Some(note) = &notice {
-                                    ui.text(note).text_size(12).text_color(GREEN).line_clamp(1);
-                                }
-                            });
+                            let tag = if selected_idx < 10 {
+                                ((b'A' + selected_idx as u8) as char).to_string()
+                            } else {
+                                (selected_idx + 1).to_string()
+                            };
+                            ui.text(format!("已选 {tag} · {model_name} · {size_label}"))
+                                .text_size(13)
+                                .text_color(SUBTEXT)
+                                .line_clamp(1)
+                                .w_fill();
                             if count > 1
                                 && ui.with_theme(btn_theme, |ui| {
                                     ui.button("全部入画布")
@@ -3969,11 +4607,21 @@ impl Workbench {
         let busy = self.generation_busy;
         let has_channel = !self.store.state.channels.is_empty();
         let size_px_text = size_display_text(&self.size);
-        let model_label = self
+        let model_choices: Vec<(String, String)> = self
             .selected_channel_config()
-            .map(|channel| channel.model)
-            .filter(|model| !model.is_empty())
-            .unwrap_or_else(|| "未设置".to_string());
+            .map(|channel| {
+                channel
+                    .available_models()
+                    .into_iter()
+                    .map(|model| (model.clone(), model))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let model_hint = if model_choices.len() > 1 {
+            format!("{} 个可选", model_choices.len())
+        } else {
+            String::new()
+        };
         let channel_choices = self
             .store
             .state
@@ -3982,6 +4630,7 @@ impl Workbench {
             .map(|channel| (channel.name.clone(), channel.name.clone()))
             .collect::<Vec<_>>();
         let mut channel_value = self.channel.clone();
+        let mut model_value = self.model.clone();
         let resolution_now = self.resolution.clone();
         let quantity_now = self.quantity.clone();
         let more_summary = format!(
@@ -4009,22 +4658,6 @@ impl Workbench {
         } else {
             format!("生成 {quantity} 张图片")
         };
-        let status_info: Option<(String, Color)> =
-            if let Some(status) = self.generation_status.clone() {
-                let color = if busy {
-                    ACCENT
-                } else if status.contains("失败")
-                    || status.contains("请")
-                    || status.contains("没有返回")
-                {
-                    WARNING_COLOR
-                } else {
-                    GREEN
-                };
-                Some((status, color))
-            } else {
-                self.generated_notice.clone().map(|note| (note, GREEN))
-            };
         let generate_shortcut = ui.shortcut_pressed(Shortcut::command(Key::Enter))
             && !self.show_template
             && !self.show_prompt_editor
@@ -4039,6 +4672,7 @@ impl Workbench {
         let mut mention_insert: Option<usize> = None;
         let mut remove_reference: Option<usize> = None;
         let mut channel_changed = false;
+        let mut model_changed = false;
         let mut clear_prompt = false;
         let mut open_template_dialog = false;
         let mut open_interface_settings = false;
@@ -4278,26 +4912,34 @@ impl Workbench {
                                 }
                                 if ui.with_theme(control_theme, |ui| {
                                     ui.select(&mut channel_value, &channel_choices)
+                                        .aria_label("选择生图接口")
                                         .w_fill()
                                         .changed()
                                 }) {
                                     channel_changed = true;
                                 }
-                                ui.row()
-                                    .w_fill()
-                                    .items_center()
-                                    .gap(8)
-                                    .px(2)
-                                    .children(|ui| {
-                                        ui.text("模型")
-                                            .text_size(11)
-                                            .text_color(SUBTEXT.alpha(0.8));
-                                        ui.spacer();
-                                        ui.text(&model_label)
-                                            .text_size(12)
-                                            .text_color(SUBTEXT)
-                                            .line_clamp(1);
-                                    });
+                                param_label_row(ui, "模型", &model_hint);
+                                let mut shown_model_choices = model_choices.clone();
+                                if !model_value.is_empty()
+                                    && !shown_model_choices
+                                        .iter()
+                                        .any(|(value, _)| value == &model_value)
+                                {
+                                    shown_model_choices
+                                        .push((model_value.clone(), model_value.clone()));
+                                }
+                                if shown_model_choices.is_empty() {
+                                    ui.text("请先在设置中为该接口添加模型")
+                                        .text_size(12)
+                                        .text_color(SUBTEXT);
+                                } else if ui.with_theme(control_theme, |ui| {
+                                    ui.select(&mut model_value, &shown_model_choices)
+                                        .aria_label("选择生图模型")
+                                        .w_fill()
+                                        .changed()
+                                }) {
+                                    model_changed = true;
+                                }
                             }
                         });
 
@@ -4570,12 +5212,6 @@ impl Workbench {
 
                 ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
                 ui.column().w_fill().px(18).py(14).gap(10).children(|ui| {
-                    if let Some((status, color)) = &status_info {
-                        ui.text(status)
-                            .text_size(12)
-                            .text_color(*color)
-                            .line_clamp(2);
-                    }
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text(format!("本次 {quantity} 张 · {size_px_text}"))
                             .text_size(12)
@@ -4615,10 +5251,23 @@ impl Workbench {
             });
 
         let generate_requested = generate_clicked || (generate_shortcut && has_channel && !busy);
-        if mode_changed || channel_changed {
+        if mode_changed || channel_changed || model_changed {
             if channel_changed {
                 self.channel = channel_value;
+                self.normalize_model_for_channel();
                 self.normalize_resolution_for_channel();
+            }
+            if model_changed && model_choices.iter().any(|(value, _)| value == &model_value) {
+                self.model = model_value;
+                if let Some(channel) = self
+                    .store
+                    .state
+                    .channels
+                    .iter_mut()
+                    .find(|channel| channel.name == self.channel)
+                {
+                    channel.model = self.model.clone();
+                }
             }
             self.save();
         }
@@ -4717,22 +5366,273 @@ impl Workbench {
     }
 
     fn normalize_model_for_channel(&mut self) {
-        if let Some(channel) = self.selected_channel_config() {
-            if !channel.model.is_empty() && self.model != channel.model {
-                self.model = channel.model;
-                self.save();
-            }
-        } else if !self.store.state.channels.is_empty() {
+        if self.store.state.channels.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        if !self
+            .store
+            .state
+            .channels
+            .iter()
+            .any(|channel| channel.name == self.channel)
+        {
             self.channel = self.store.state.channels[0].name.clone();
+            changed = true;
+        }
+        if let Some(channel) = self.selected_channel_config() {
+            let preferred = self.model.trim();
+            let resolved = if channel.contains_model(preferred) {
+                preferred.to_string()
+            } else {
+                channel.default_model()
+            };
+            if !resolved.is_empty() && self.model != resolved {
+                self.model = resolved;
+                changed = true;
+            }
+        }
+        if changed {
             self.save();
         }
     }
 
     fn resolved_api_model(&self, channel: &Channel) -> String {
-        if channel.model.trim().is_empty() {
-            self.model.clone()
+        let preferred = if self.channel == channel.name {
+            self.model.trim().to_string()
         } else {
-            channel.model.clone()
+            channel.default_model()
+        };
+        if channel.contains_model(&preferred) {
+            preferred
+        } else {
+            let default = channel.default_model();
+            if default.is_empty() {
+                self.model.trim().to_string()
+            } else {
+                default
+            }
+        }
+    }
+
+    fn add_interface_model_input(&mut self) {
+        let model = self.interface_model.trim().to_string();
+        if model.is_empty() {
+            return;
+        }
+        self.interface_models =
+            merge_model_lists(&self.interface_models, std::slice::from_ref(&model));
+        self.interface_model_options =
+            merge_model_lists(&self.interface_model_options, &self.interface_models);
+        self.interface_model.clear();
+    }
+
+    fn add_interface_from_form(&mut self) {
+        let name = self.interface_name.trim().to_string();
+        let base_url = self.interface_url.trim().to_string();
+        let api_key = self.interface_key.trim().to_string();
+        let mut selected_models = self.interface_models.clone();
+        let pending_model = self.interface_model.trim().to_string();
+        if !pending_model.is_empty() {
+            selected_models = merge_model_lists(&selected_models, &[pending_model]);
+        }
+        let models = sanitize_model_list(&selected_models);
+        if api_key.is_empty() {
+            self.settings_notice = Some("请先填写 API Key，再添加接口".into());
+            return;
+        }
+        if name.is_empty() || base_url.is_empty() {
+            self.settings_notice = Some("请填写接口名称和接口地址".into());
+            return;
+        }
+        if models.is_empty() {
+            self.settings_notice = Some("请至少添加或获取一个模型".into());
+            return;
+        }
+        if self
+            .store
+            .state
+            .channels
+            .iter()
+            .any(|channel| channel.name == name)
+        {
+            self.settings_notice = Some("接口名称已经存在，请换一个名称".into());
+            return;
+        }
+
+        let id = Uuid::new_v4().to_string();
+        if let Err(error) = CredentialStore::set(&id, &api_key) {
+            self.settings_notice = Some(format!("API Key 保存失败：{error}"));
+            return;
+        }
+
+        let kind = if self.interface_protocol == "gemini_native" {
+            "Gemini 原生"
+        } else {
+            "OpenAI 兼容"
+        };
+        let default_model = models[0].clone();
+        let model_count = models.len();
+        self.store.state.channels.push(Channel {
+            id,
+            name: name.clone(),
+            kind: kind.into(),
+            base_url,
+            model: default_model.clone(),
+            models,
+            enabled: true,
+            protocol: self.interface_protocol.clone(),
+            granularities: sanitize_granularities(&self.interface_granularities),
+        });
+        self.channel = name;
+        self.model = default_model;
+        self.normalize_resolution_for_channel();
+        self.interface_name.clear();
+        self.interface_url.clear();
+        self.interface_key.clear();
+        self.interface_model.clear();
+        self.interface_models.clear();
+        self.interface_model_options.clear();
+        self.interface_granularities = default_interface_granularities(&self.interface_protocol);
+        self.settings_notice = Some(format!(
+            "接口已添加（{model_count} 个模型），API Key 已保存到系统凭据管理器"
+        ));
+        self.save();
+    }
+
+    fn add_channel_model(&mut self, channel_id: &str, model: &str) -> bool {
+        let model = model.trim();
+        if model.is_empty() {
+            self.settings_notice = Some("请输入模型 ID".into());
+            return false;
+        }
+        let Some(channel) = self
+            .store
+            .state
+            .channels
+            .iter_mut()
+            .find(|channel| channel.id == channel_id)
+        else {
+            return false;
+        };
+        let added = !channel.contains_model(model);
+        channel.models = merge_model_lists(&channel.available_models(), &[model.to_string()]);
+        channel.model = channel.default_model();
+        let channel_name = channel.name.clone();
+        self.settings_notice = Some(if added {
+            format!("已为「{channel_name}」添加模型 {model}")
+        } else {
+            format!("模型 {model} 已存在于「{channel_name}」")
+        });
+        self.save();
+        true
+    }
+
+    fn start_model_fetch(&mut self, target: ModelFetchTarget, base_url: String, api_key: String) {
+        if self.model_fetch_busy {
+            return;
+        }
+        if api_key.trim().is_empty() {
+            self.settings_notice = Some("请先填写 API Key 再获取模型".into());
+            return;
+        }
+        if base_url.trim().is_empty() {
+            self.settings_notice = Some("请填写接口地址后再获取模型".into());
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.model_fetch_rx = Some(rx);
+        self.model_fetch_busy = true;
+        self.model_fetch_target = Some(target.clone());
+        self.settings_notice = Some("正在获取模型并筛选 gpt-image…".into());
+        thread::spawn(move || {
+            let result = api::fetch_openai_image_models(&base_url, &api_key);
+            let _ = tx.send((target, result));
+        });
+    }
+
+    fn start_channel_model_fetch(&mut self, channel: &Channel) {
+        let Some(api_key) = CredentialStore::get(&channel.id) else {
+            self.settings_notice = Some(format!(
+                "{} 尚未设置 API Key，请先点击「设置密钥」",
+                channel.name
+            ));
+            return;
+        };
+        self.start_model_fetch(
+            ModelFetchTarget::Channel(channel.id.clone()),
+            channel.base_url.clone(),
+            api_key,
+        );
+    }
+
+    fn poll_model_fetch(&mut self) {
+        let Some(receiver) = self.model_fetch_rx.as_ref() else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok((target, result)) => {
+                self.model_fetch_rx = None;
+                self.model_fetch_busy = false;
+                self.model_fetch_target = None;
+                match result {
+                    Ok(models) if models.is_empty() => {
+                        self.settings_notice = Some(
+                            "未发现 gpt-image 模型（已过滤文本模型），可手动输入模型 ID".into(),
+                        );
+                    }
+                    Ok(models) => match target {
+                        ModelFetchTarget::NewInterface => {
+                            if self.interface_protocol == "openai_compatible" {
+                                self.interface_model_options =
+                                    merge_model_lists(&self.interface_model_options, &models);
+                                self.interface_models =
+                                    merge_model_lists(&self.interface_models, &models);
+                                self.settings_notice = Some(format!(
+                                    "已获取 {} 个 gpt-image 模型（文本模型已自动过滤）",
+                                    models.len()
+                                ));
+                            } else {
+                                self.settings_notice =
+                                    Some("接口协议已切换，未写入先前获取的模型".into());
+                            }
+                        }
+                        ModelFetchTarget::Channel(channel_id) => {
+                            let mut channel_name = None;
+                            if let Some(channel) = self
+                                .store
+                                .state
+                                .channels
+                                .iter_mut()
+                                .find(|channel| channel.id == channel_id)
+                            {
+                                channel.models =
+                                    merge_model_lists(&channel.available_models(), &models);
+                                channel.model = channel.default_model();
+                                channel_name = Some(channel.name.clone());
+                            }
+                            if let Some(channel_name) = channel_name {
+                                self.normalize_model_for_channel();
+                                self.save();
+                                self.settings_notice = Some(format!(
+                                    "已同步 {} 个 gpt-image 模型到「{channel_name}」",
+                                    models.len()
+                                ));
+                            }
+                        }
+                    },
+                    Err(error) => {
+                        self.settings_notice = Some(format!("获取模型失败：{error}"));
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Disconnected) => {
+                self.model_fetch_rx = None;
+                self.model_fetch_busy = false;
+                self.model_fetch_target = None;
+                self.settings_notice = Some("获取模型任务意外中断".into());
+            }
         }
     }
 
@@ -4762,10 +5662,8 @@ impl Workbench {
         let model_override = model_override
             .map(|m| m.trim().to_owned())
             .filter(|m| !m.is_empty());
-        let api_model = model_override
-            .clone()
-            .unwrap_or_else(|| self.resolved_api_model(&channel));
-        let model = model_override.unwrap_or_else(|| self.model.clone());
+        let api_model = model_override.unwrap_or_else(|| self.resolved_api_model(&channel));
+        let model = api_model.clone();
         let reference_paths = if self.generation_mode == 1 {
             reference_override
                 .map(|path| vec![path])
@@ -4812,6 +5710,7 @@ impl Workbench {
             &request_resolution,
         );
         let request_aspect_ratio = self.gemini_aspect_ratio_value();
+        let is_gpt_image = api_model.to_ascii_lowercase().contains("gpt-image");
         let request = api::ImageRequest {
             base_url: channel.base_url.clone(),
             api_key,
@@ -4822,12 +5721,8 @@ impl Workbench {
             size: request_size,
             aspect_ratio: request_aspect_ratio,
             image_size: request_resolution,
-            quality: api_model
-                .starts_with("gpt-image-")
-                .then(|| self.quality.clone()),
-            output_format: api_model
-                .starts_with("gpt-image-")
-                .then(|| self.output_format.clone()),
+            quality: is_gpt_image.then(|| self.quality.clone()),
+            output_format: is_gpt_image.then(|| self.output_format.clone()),
             reference_png: reference_paths.first().and_then(|path| fs::read(path).ok()),
             reference_mime_type: reference_paths.first().map(|path| {
                 path.file_name()
@@ -4861,6 +5756,11 @@ impl Workbench {
                 .collect(),
             mask_png: mask_override,
         };
+        let save_dir = if self.generation_mode == 1 || request.mask_png.is_some() {
+            self.image_to_image_storage_dir()
+        } else {
+            self.text_to_image_storage_dir()
+        };
         let (tx, rx) = mpsc::channel();
         self.generation_rx = Some(rx);
         self.generation_busy = true;
@@ -4874,6 +5774,7 @@ impl Workbench {
                 provider,
                 model,
                 quantity,
+                save_dir,
             });
         });
     }
@@ -4902,17 +5803,14 @@ impl Workbench {
             self.settings_notice = Some(format!("{} 尚未设置 API Key", channel.name));
             return;
         };
+        let model = self.resolved_api_model(&channel);
         let (tx, rx) = mpsc::channel();
         self.connection_rx = Some(rx);
         self.connection_busy = true;
         self.settings_notice = Some(format!("正在测试 {}…", channel.name));
         thread::spawn(move || {
-            let result = api::test_connection(
-                &channel.base_url,
-                &api_key,
-                channel.protocol_name(),
-                &channel.model,
-            );
+            let result =
+                api::test_connection(&channel.base_url, &api_key, channel.protocol_name(), &model);
             let _ = tx.send((channel.name, result));
         });
     }
@@ -4952,7 +5850,12 @@ impl Workbench {
             return;
         }
         let batch_id = Uuid::new_v4().simple().to_string();
-        let _ = fs::create_dir_all(self.current_assets_dir());
+        let fallback_dir = self.current_assets_dir();
+        let mut write_dir = outcome.save_dir.clone();
+        if fs::create_dir_all(&write_dir).is_err() {
+            write_dir = fallback_dir.clone();
+        }
+        let _ = fs::create_dir_all(&write_dir);
         let mut paths = Vec::new();
         let mut decoded = Vec::new();
         for (index, image) in results.iter().enumerate() {
@@ -4963,12 +5866,23 @@ impl Workbench {
             } else {
                 "png"
             };
-            let path = self
-                .current_assets_dir()
-                .join(format!("{batch_id}-{index}.{extension}"));
-            if fs::write(&path, &image.bytes).is_ok()
-                && let Some(bitmap) = decode_bitmap(&image.bytes, &image.mime_type)
-            {
+            let file_name = format!("{batch_id}-{index}.{extension}");
+            let mut path = write_dir.join(&file_name);
+            if fs::write(&path, &image.bytes).is_err() {
+                // 自定义目录被删除、拔盘或无权限时回退到原资料库目录，避免已生成的图丢失。
+                if write_dir != fallback_dir {
+                    let _ = fs::create_dir_all(&fallback_dir);
+                    let alt = fallback_dir.join(&file_name);
+                    if fs::write(&alt, &image.bytes).is_ok() {
+                        path = alt;
+                    } else {
+                        continue;
+                    }
+                } else {
+                    continue;
+                }
+            }
+            if let Some(bitmap) = decode_bitmap(&image.bytes, &image.mime_type) {
                 decoded.push(bitmap);
                 paths.push(path);
             }
@@ -5724,7 +6638,9 @@ impl Workbench {
             .filter(|channel| channel.enabled)
             .chain(self.store.state.channels.iter())
         {
-            push_model(&mut models, self.resolved_api_model(channel));
+            for model in channel.available_models() {
+                push_model(&mut models, model);
+            }
         }
         push_model(&mut models, self.local_redraw_model.clone());
         if models.is_empty() {
@@ -5736,7 +6652,7 @@ impl Workbench {
     fn local_redraw_target_channel(&self) -> Option<Channel> {
         let current = self.selected_channel_config();
         if let Some(channel) = &current
-            && self.resolved_api_model(channel) == self.local_redraw_model
+            && channel.contains_model(&self.local_redraw_model)
         {
             return Some(channel.clone());
         }
@@ -5744,7 +6660,7 @@ impl Workbench {
             .state
             .channels
             .iter()
-            .filter(|channel| self.resolved_api_model(channel) == self.local_redraw_model)
+            .filter(|channel| channel.contains_model(&self.local_redraw_model))
             .max_by_key(|channel| channel.enabled)
             .cloned()
             .or(current)
@@ -6063,6 +6979,7 @@ impl Workbench {
             ui.close_window();
             return;
         }
+        self.normalize_model_for_channel();
         let op = self.canvas_ai;
         let generate = op == CanvasAi::Generate;
         ui.set_title(op.label());
@@ -7609,7 +8526,7 @@ impl Workbench {
             return;
         }
         self.confirm_parent = match target {
-            DeleteTarget::Channel(_) => settings_window_id(),
+            DeleteTarget::Channel(_) | DeleteTarget::ChannelModel { .. } => settings_window_id(),
             DeleteTarget::Category(_) | DeleteTarget::Template(_) => {
                 if self.show_template {
                     template_picker_window_id()
@@ -7660,7 +8577,40 @@ impl Workbench {
             self.show_key_dialog = false;
             self.key_value.clear();
         }
+        self.normalize_model_for_channel();
+        self.normalize_resolution_for_channel();
         self.settings_notice = Some(format!("已删除接口：{}", removed.name));
+        self.save();
+    }
+
+    fn delete_channel_model(&mut self, channel_id: &str, model: &str) {
+        let Some(index) = self
+            .store
+            .state
+            .channels
+            .iter()
+            .position(|channel| channel.id == channel_id)
+        else {
+            return;
+        };
+        let current = self.store.state.channels[index].available_models();
+        if current.len() <= 1 {
+            self.settings_notice = Some("每个接口至少需要保留一个模型".into());
+            return;
+        }
+        let remaining: Vec<String> = current.into_iter().filter(|item| item != model).collect();
+        if remaining.is_empty() {
+            return;
+        }
+        let channel = &mut self.store.state.channels[index];
+        channel.models = remaining;
+        channel.model = channel.default_model();
+        let channel_name = channel.name.clone();
+        let fallback_model = channel.default_model();
+        if self.channel == channel_name && self.model == model {
+            self.model = fallback_model;
+        }
+        self.settings_notice = Some(format!("已从「{channel_name}」移除模型：{model}"));
         self.save();
     }
 
@@ -7703,6 +8653,21 @@ impl Workbench {
                     "该接口的配置将从列表中移除；若它是当前默认接口，将自动切换到剩余的第一个接口。".into(),
                 ))
             }
+            DeleteTarget::ChannelModel { channel_id, model } => {
+                let channel = self
+                    .store
+                    .state
+                    .channels
+                    .iter()
+                    .find(|channel| &channel.id == channel_id)?;
+                Some((
+                    format!("确定移除模型「{model}」吗？"),
+                    format!(
+                        "该模型将从接口「{}」的模型列表中移除；若它是当前模型，将自动切换到其他已配置模型。",
+                        channel.name
+                    ),
+                ))
+            }
             DeleteTarget::CanvasSelection => {
                 let count = self.canvas_scene.selected_ids.len();
                 if count == 0 {
@@ -7721,6 +8686,9 @@ impl Workbench {
             Some(DeleteTarget::Category(name)) => self.delete_prompt_category(&name),
             Some(DeleteTarget::Template(id)) => self.delete_prompt_template_by_id(&id),
             Some(DeleteTarget::Channel(id)) => self.delete_channel_by_id(&id),
+            Some(DeleteTarget::ChannelModel { channel_id, model }) => {
+                self.delete_channel_model(&channel_id, &model);
+            }
             Some(DeleteTarget::CanvasSelection) if !self.canvas_scene.selected_ids.is_empty() => {
                 let before = self.canvas_scene.clone();
                 self.canvas_scene.remove_selection();
@@ -8568,7 +9536,7 @@ impl Workbench {
         if self.settings_section == "通道"
             || !matches!(
                 self.settings_section.as_str(),
-                "接口" | "外观" | "数据" | "关于"
+                "接口" | "存储" | "外观" | "数据" | "关于"
             )
         {
             self.settings_section = "接口".into();
@@ -8585,8 +9553,13 @@ impl Workbench {
         let sections = [
             (
                 "接口",
-                "接口 通道 模型 协议 密钥 api 地址 供应商 默认 接口地址 粒度 清晰度 分辨率 1K 2K 4K 8K",
+                "接口 通道 模型 多模型 获取模型 gpt-image 协议 密钥 api 地址 供应商 默认 接口地址 粒度 清晰度 分辨率 1K 2K 4K 8K",
                 IconName::Server,
+            ),
+            (
+                "存储",
+                "存储 保存 下载 位置 路径 目录 文生图 图生图 默认文件夹 downloads storage",
+                IconName::HardDrive,
             ),
             (
                 "外观",
@@ -8595,7 +9568,7 @@ impl Workbench {
             ),
             (
                 "数据",
-                "数据 资料库 备份 恢复 sqlite 存储 路径 位置 导出",
+                "数据 资料库 备份 恢复 sqlite 路径 位置 导出 备份位置",
                 IconName::Database,
             ),
             (
@@ -8627,6 +9600,8 @@ impl Workbench {
         let mut remove_interface_id: Option<String> = None;
         let mut default_interface: Option<String> = None;
         let mut new_interface_granularity_click: Option<String> = None;
+        let mut storage_apply: Option<(bool, String)> = None;
+        let mut storage_pick: Option<bool> = None;
 
         ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
             ui.row().w_fill().h_fill().gap(0).children(|ui| {
@@ -8776,6 +9751,117 @@ impl Workbench {
                                                     });
                                                 });
                                         });
+                                });
+                            }
+                            "存储" => {
+                                let btn_theme = settings_button_theme(ui.theme());
+                                let default_dir = default_download_dir();
+                                let default_display = default_dir.to_string_lossy().into_owned();
+                                let notice = self.settings_notice.clone();
+                                let t2i_dirty = self.text_to_image_dir_input.trim()
+                                    != self
+                                        .text_to_image_storage_dir()
+                                        .to_string_lossy()
+                                        .as_ref();
+                                let i2i_dirty = self.image_to_image_dir_input.trim()
+                                    != self
+                                        .image_to_image_storage_dir()
+                                        .to_string_lossy()
+                                        .as_ref();
+
+                                ui.column().w_fill().gap(0).children(|ui| {
+                                    settings_group_heading(ui, "默认保存位置");
+                                    ui.column()
+                                        .w_fill()
+                                        .gap(0)
+                                        .rounded(12)
+                                        .bg(SURFACE)
+                                        .children(|ui| {
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(12)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
+                                                        ui.text("文生图保存位置")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("文字生成图片的保存目录，默认保存到系统下载目录")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    let result = settings_storage_editor(
+                                                        ui,
+                                                        &mut self.text_to_image_dir_input,
+                                                        StorageEditorConfig {
+                                                            aria_prefix: "文生图存储位置",
+                                                            placeholder: &default_display,
+                                                            control_theme,
+                                                            btn_theme,
+                                                            dirty: t2i_dirty,
+                                                        },
+                                                    );
+                                                    if let Some(value) = result.apply_value {
+                                                        storage_apply = Some((false, value));
+                                                    }
+                                                    if result.pick_requested {
+                                                        storage_pick = Some(false);
+                                                    }
+                                                });
+                                            settings_divider(ui);
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(12)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
+                                                        ui.text("图生图保存位置")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text(
+                                                            "图生图与局部重绘结果保存目录，默认为下载目录",
+                                                        )
+                                                        .text_size(13)
+                                                        .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    let result = settings_storage_editor(
+                                                        ui,
+                                                        &mut self.image_to_image_dir_input,
+                                                        StorageEditorConfig {
+                                                            aria_prefix: "图生图存储位置",
+                                                            placeholder: &default_display,
+                                                            control_theme,
+                                                            btn_theme,
+                                                            dirty: i2i_dirty,
+                                                        },
+                                                    );
+                                                    if let Some(value) = result.apply_value {
+                                                        storage_apply = Some((true, value));
+                                                    }
+                                                    if result.pick_requested {
+                                                        storage_pick = Some(true);
+                                                    }
+                                                });
+                                        });
+                                });
+                                ui.row().w_fill().px(4).pt(10).children(|ui| {
+                                    if let Some(note) = &notice {
+                                        ui.text(note)
+                                            .text_size(13)
+                                            .text_color(settings_notice_color(note))
+                                            .line_clamp(2);
+                                    } else {
+                                        ui.text(
+                                            "修改立即生效，仅影响之后生成的图片；已保存的图片、画布项目与资料库索引不会被移动。",
+                                        )
+                                        .text_size(12)
+                                        .text_color(SUBTEXT.alpha(0.7))
+                                        .line_clamp(2);
+                                    }
                                 });
                             }
                             "数据" => {
@@ -8948,12 +10034,39 @@ impl Workbench {
                                 });
                             }
                             "接口" => {
+                                self.normalize_model_for_channel();
                                 let btn_theme = settings_button_theme(ui.theme());
                                 let mut delete_theme = btn_theme;
                                 delete_theme.secondary_foreground = Color::hex(0xF27D88);
                                 let notice = self.settings_notice.clone();
                                 let busy = self.connection_busy;
+                                let model_fetch_busy = self.model_fetch_busy;
+                                let model_fetch_target = self.model_fetch_target.clone();
                                 let channel_count = self.store.state.channels.len();
+
+                                let channel_choices: Vec<(String, String)> = self
+                                    .store
+                                    .state
+                                    .channels
+                                    .iter()
+                                    .map(|channel| {
+                                        (channel.name.clone(), channel.name.clone())
+                                    })
+                                    .collect();
+                                let default_model_options: Vec<(String, String)> = self
+                                    .selected_channel_config()
+                                    .map(|channel| {
+                                        channel
+                                            .available_models()
+                                            .into_iter()
+                                            .map(|model| (model.clone(), model))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let mut default_channel_value = self.channel.clone();
+                                let mut default_model_value = self.model.clone();
+                                let mut default_channel_changed = false;
+                                let mut default_model_changed = false;
 
                                 ui.column().w_fill().gap(0).children(|ui| {
                                     settings_group_heading(ui, "默认接口");
@@ -8975,15 +10088,6 @@ impl Workbench {
                                                             .text_color(SUBTEXT);
                                                     });
                                             } else {
-                                                let channel_choices = self
-                                                    .store
-                                                    .state
-                                                    .channels
-                                                    .iter()
-                                                    .map(|channel| {
-                                                        (channel.name.clone(), channel.name.clone())
-                                                    })
-                                                    .collect::<Vec<_>>();
                                                 ui.row()
                                                     .w_fill()
                                                     .px(14)
@@ -8991,29 +10095,85 @@ impl Workbench {
                                                     .items_center()
                                                     .gap(12)
                                                     .children(|ui| {
-                                                        ui.column().w_fill().gap(4).children(|ui| {
+                                                        ui.column().w_fill().gap(8).children(|ui| {
                                                             ui.text("默认生图接口")
                                                                 .text_size(15)
                                                                 .text_color(TEXT);
-                                                            ui.text("文生图与图生图都会使用这里选择的接口")
+                                                            ui.text("文生图与图生图默认使用的接口")
                                                                 .text_size(13)
-                                                                .text_color(SUBTEXT);
+                                                                .text_color(SUBTEXT.alpha(0.7));
                                                         });
                                                         if ui.with_theme(control_theme, |ui| {
                                                             ui.select(
-                                                                &mut self.channel,
+                                                                &mut default_channel_value,
                                                                 &channel_choices,
                                                             )
-                                                            .w(210)
+                                                            .aria_label("默认生图接口选择")
+                                                            .w(SETTINGS_CONTROL_WIDTH)
                                                             .changed()
                                                         }) {
-                                                            self.normalize_resolution_for_channel();
-                                                            self.save();
+                                                            default_channel_changed = true;
+                                                        }
+                                                    });
+                                                settings_divider(ui);
+                                                ui.row()
+                                                    .w_fill()
+                                                    .px(14)
+                                                    .py(12)
+                                                    .items_center()
+                                                    .gap(12)
+                                                    .children(|ui| {
+                                                        ui.column().w_fill().gap(8).children(|ui| {
+                                                            ui.text("默认生图模型")
+                                                                .text_size(15)
+                                                                .text_color(TEXT);
+                                                            ui.text("当前接口下的默认模型，也可在工作台临时切换")
+                                                                .text_size(13)
+                                                                .text_color(SUBTEXT.alpha(0.7));
+                                                        });
+                                                        if default_model_options.is_empty() {
+                                                            ui.text("未配置模型")
+                                                                .text_size(13)
+                                                                .text_color(SUBTEXT)
+                                                                .w(SETTINGS_CONTROL_WIDTH);
+                                                        } else if ui.with_theme(control_theme, |ui| {
+                                                            ui.select(
+                                                                &mut default_model_value,
+                                                                &default_model_options,
+                                                            )
+                                                            .aria_label("默认生图模型选择")
+                                                            .w(SETTINGS_CONTROL_WIDTH)
+                                                            .changed()
+                                                        }) {
+                                                            default_model_changed = true;
                                                         }
                                                     });
                                             }
                                         });
                                 });
+                                if default_channel_changed {
+                                    self.channel = default_channel_value;
+                                    self.normalize_model_for_channel();
+                                    self.normalize_resolution_for_channel();
+                                    self.save();
+                                }
+                                if default_model_changed
+                                    && default_model_options
+                                        .iter()
+                                        .any(|(value, _)| value == &default_model_value)
+                                {
+                                    self.model = default_model_value;
+                                    if let Some(channel) = self
+                                        .store
+                                        .state
+                                        .channels
+                                        .iter_mut()
+                                        .find(|channel| channel.name == self.channel)
+                                    {
+                                        channel.model = self.model.clone();
+                                    }
+                                    self.save();
+                                }
 
                                 ui.column().w_fill().gap(0).children(|ui| {
                                     settings_group_heading(ui, "新增接口");
@@ -9023,41 +10183,6 @@ impl Workbench {
                                         .rounded(12)
                                         .bg(SURFACE)
                                         .children(|ui| {
-                                            let protocol_choices = [
-                                                ("openai_compatible".to_string(), "OpenAI 兼容"),
-                                                ("gemini_native".to_string(), "Gemini 原生"),
-                                            ];
-                                            for (label, desc, field) in [
-                                                ("接口名称", "用于在列表中识别该接口", 0u8),
-                                                ("模型名称", "模型 ID，例如 gpt-image-1", 1),
-                                                ("接口地址", "Base URL，例如 https://api.openai.com/v1", 2),
-                                            ] {
-                                                ui.row()
-                                                    .w_fill()
-                                                    .px(14)
-                                                    .py(11)
-                                                    .items_center()
-                                                    .gap(12)
-                                                    .children(|ui| {
-                                                        ui.column().w_fill().gap(4).children(|ui| {
-                                                            ui.text(label)
-                                                                .text_size(15)
-                                                                .text_color(TEXT);
-                                                            ui.text(desc)
-                                                                .text_size(13)
-                                                                .text_color(SUBTEXT);
-                                                        });
-                                                        ui.with_theme(control_theme, |ui| {
-                                                            let input = match field {
-                                                                0 => ui.text_input(&mut self.interface_name),
-                                                                1 => ui.text_input(&mut self.interface_model),
-                                                                _ => ui.text_input(&mut self.interface_url),
-                                                            };
-                                                            input.w(290);
-                                                        });
-                                                    });
-                                                settings_divider(ui);
-                                            }
                                             ui.row()
                                                 .w_fill()
                                                 .px(14)
@@ -9065,20 +10190,49 @@ impl Workbench {
                                                 .items_center()
                                                 .gap(12)
                                                 .children(|ui| {
-                                                    ui.column().w_fill().gap(4).children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
+                                                        ui.text("接口名称")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("用于在列表中识别该接口")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    ui.with_theme(control_theme, |ui| {
+                                                        ui.text_input(&mut self.interface_name)
+                                                            .placeholder("例如：主力生图接口")
+                                                            .w(SETTINGS_CONTROL_WIDTH)
+                                                            .aria_label("新增接口名称");
+                                                    });
+                                                });
+                                            settings_divider(ui);
+
+                                            let protocol_choices = [
+                                                ("openai_compatible".to_string(), "OpenAI 兼容"),
+                                                ("gemini_native".to_string(), "Gemini 原生"),
+                                            ];
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(11)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
                                                         ui.text("接口协议")
                                                             .text_size(15)
                                                             .text_color(TEXT);
                                                         ui.text("OpenAI Images 兼容或 Gemini 原生协议")
                                                             .text_size(13)
-                                                            .text_color(SUBTEXT);
+                                                            .text_color(SUBTEXT.alpha(0.7));
                                                     });
                                                     let protocol_changed = ui.with_theme(control_theme, |ui| {
                                                         ui.select(
                                                             &mut self.interface_protocol,
                                                             &protocol_choices,
                                                         )
-                                                        .w(210)
+                                                        .aria_label("新增接口协议选择")
+                                                        .w(SETTINGS_CONTROL_WIDTH)
                                                         .changed()
                                                     });
                                                     if protocol_changed {
@@ -9086,9 +10240,13 @@ impl Workbench {
                                                             default_interface_granularities(
                                                                 &self.interface_protocol,
                                                             );
+                                                        self.interface_models.clear();
+                                                        self.interface_model_options.clear();
+                                                        self.interface_model.clear();
                                                     }
                                                 });
                                             settings_divider(ui);
+
                                             ui.row()
                                                 .w_fill()
                                                 .px(14)
@@ -9096,13 +10254,116 @@ impl Workbench {
                                                 .items_center()
                                                 .gap(12)
                                                 .children(|ui| {
-                                                    ui.column().w_fill().gap(4).children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
+                                                        ui.text("接口地址")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("Base URL，例如 https://api.openai.com/v1")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    ui.with_theme(control_theme, |ui| {
+                                                        ui.text_input(&mut self.interface_url)
+                                                            .placeholder("https://api.openai.com/v1")
+                                                            .w(SETTINGS_CONTROL_WIDTH)
+                                                            .aria_label("新增接口地址");
+                                                    });
+                                                });
+                                            settings_divider(ui);
+
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(11)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
+                                                        ui.text("API 密钥")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("必填，获取模型时使用；仅保存在系统凭据管理器")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    ui.with_theme(control_theme, |ui| {
+                                                        ui.text_input(&mut self.interface_key)
+                                                            .placeholder("sk-...")
+                                                            .password()
+                                                            .revealable()
+                                                            .w(SETTINGS_CONTROL_WIDTH)
+                                                            .aria_label("新增接口 API Key");
+                                                    });
+                                                });
+                                            settings_divider(ui);
+
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(11)
+                                                .items_start()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().pt(7).gap(8).children(|ui| {
+                                                        ui.text("支持模型")
+                                                            .text_size(15)
+                                                            .text_color(TEXT);
+                                                        ui.text("支持多个模型，可下拉勾选或在下方手动添加")
+                                                            .text_size(13)
+                                                            .text_color(SUBTEXT.alpha(0.7));
+                                                    });
+                                                    let is_openai =
+                                                        self.interface_protocol == "openai_compatible";
+                                                    let new_fetch_target =
+                                                        ModelFetchTarget::NewInterface;
+                                                    let this_fetch_busy = model_fetch_busy
+                                                        && model_fetch_target.as_ref()
+                                                            == Some(&new_fetch_target);
+                                                    let edit_result = settings_model_editor(
+                                                        ui,
+                                                        &mut self.interface_models,
+                                                        &mut self.interface_model_options,
+                                                        &mut self.interface_model,
+                                                        ModelEditorConfig {
+                                                            id_prefix: "新增接口",
+                                                            fetch_aria_label: "获取模型",
+                                                            control_theme,
+                                                            btn_theme,
+                                                            show_fetch: is_openai,
+                                                            protect_last: false,
+                                                            fetch_busy: model_fetch_busy,
+                                                            this_fetch_busy,
+                                                        },
+                                                    );
+                                                    if edit_result.add_requested {
+                                                        self.add_interface_model_input();
+                                                    }
+                                                    if edit_result.fetch_requested {
+                                                        let base_url = self.interface_url.clone();
+                                                        let api_key = self.interface_key.clone();
+                                                        self.start_model_fetch(
+                                                            new_fetch_target,
+                                                            base_url,
+                                                            api_key,
+                                                        );
+                                                    }
+                                                });
+                                            settings_divider(ui);
+
+                                            ui.row()
+                                                .w_fill()
+                                                .px(14)
+                                                .py(11)
+                                                .items_center()
+                                                .gap(12)
+                                                .children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
                                                         ui.text("支持粒度")
                                                             .text_size(15)
                                                             .text_color(TEXT);
                                                         ui.text("勾选后工作台参数面板只显示这些清晰度档位")
                                                             .text_size(13)
-                                                            .text_color(SUBTEXT);
+                                                            .text_color(SUBTEXT.alpha(0.7));
                                                     });
                                                     new_interface_granularity_click =
                                                         settings_granularity_chips(
@@ -9111,6 +10372,7 @@ impl Workbench {
                                                         );
                                                 });
                                             settings_divider(ui);
+
                                             ui.row()
                                                 .w_fill()
                                                 .px(14)
@@ -9118,18 +10380,19 @@ impl Workbench {
                                                 .items_center()
                                                 .gap(12)
                                                 .children(|ui| {
-                                                    ui.column().w_fill().gap(4).children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
                                                         ui.text("凭据与保存")
                                                             .text_size(15)
                                                             .text_color(TEXT);
                                                         if let Some(note) = &notice {
                                                             ui.text(note.as_str())
                                                                 .text_size(13)
-                                                                .text_color(settings_notice_color(note));
+                                                                .text_color(settings_notice_color(note))
+                                                                .line_clamp(2);
                                                         } else {
-                                                            ui.text("添加后请在对应接口卡片上设置 API Key")
+                                                            ui.text("需填写 API Key 和至少一个模型，密钥不会写入配置文件")
                                                                 .text_size(13)
-                                                                .text_color(SUBTEXT);
+                                                                .text_color(SUBTEXT.alpha(0.7));
                                                         }
                                                     });
                                                     if ui.with_theme(btn_theme, |ui| {
@@ -9172,12 +10435,51 @@ impl Workbench {
                                         for index in 0..channel_count {
                                             let channel =
                                                 self.store.state.channels[index].clone();
+                                            let channel_id = channel.id.clone();
+                                            let channel_name = channel.name.clone();
                                             let is_default = self.channel == channel.name;
                                             let mut endpoint = channel.base_url.clone();
                                             let mut endpoint_changed = false;
                                             let mut card_granularity_click: Option<String> = None;
                                             let mut open_key_dialog = false;
                                             let mut test_connection = false;
+                                            let mut card_model_fetch = false;
+                                            let mut default_card_model_changed = false;
+                                            let mut model_edit = ModelEditorResult::default();
+                                            let mut models = channel.available_models();
+                                            let mut model_candidates = models.clone();
+                                            let default_card_model_options: Vec<(String, String)> =
+                                                models
+                                                    .iter()
+                                                    .map(|model| (model.clone(), model.clone()))
+                                                    .collect();
+                                            let mut default_card_model = channel.default_model();
+                                            let mut model_input = self
+                                                .channel_model_inputs
+                                                .get(&channel_id)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let id_prefix = format!("接口{channel_name}");
+                                            let fetch_aria = format!("{id_prefix}获取模型");
+                                            let is_openai = !channel
+                                                .protocol_name()
+                                                .to_ascii_lowercase()
+                                                .contains("gemini");
+                                            let fetch_target =
+                                                ModelFetchTarget::Channel(channel_id.clone());
+                                            let this_fetch_busy = model_fetch_busy
+                                                && model_fetch_target.as_ref()
+                                                    == Some(&fetch_target);
+                                            let card_notice = self
+                                                .settings_notice
+                                                .as_ref()
+                                                .filter(|note| note.contains(&channel_name))
+                                                .cloned();
+                                            let model_summary = if models.len() > 1 {
+                                                format!("{} 个模型 · 当前 {}", models.len(), channel.default_model())
+                                            } else {
+                                                channel.default_model()
+                                            };
 
                                             ui.column()
                                                 .w_fill()
@@ -9204,7 +10506,7 @@ impl Workbench {
                                                                         .w_fill();
                                                                     ui.text(format!(
                                                                         "{} · {}",
-                                                                        channel.kind, channel.model
+                                                                        channel.kind, model_summary
                                                                     ))
                                                                     .text_size(13)
                                                                     .text_color(SUBTEXT)
@@ -9273,17 +10575,78 @@ impl Workbench {
                                                     ui.row()
                                                         .w_fill()
                                                         .px(14)
+                                                        .py(11)
+                                                        .items_start()
+                                                        .gap(12)
+                                                        .children(|ui| {
+                                                            ui.column().w_fill().pt(6).gap(8).children(|ui| {
+                                                                ui.text("模型列表")
+                                                                    .text_size(14)
+                                                                    .text_color(TEXT);
+                                                                ui.text("可配置多个模型，移除已保存模型需二次确认")
+                                                                    .text_size(12)
+                                                                    .text_color(SUBTEXT.alpha(0.7));
+                                                            });
+                                                            model_edit = settings_model_editor(
+                                                                ui,
+                                                                &mut models,
+                                                                &mut model_candidates,
+                                                                &mut model_input,
+                                                                ModelEditorConfig {
+                                                                    id_prefix: &id_prefix,
+                                                                    fetch_aria_label: &fetch_aria,
+                                                                    control_theme,
+                                                                    btn_theme,
+                                                                    show_fetch: is_openai,
+                                                                    protect_last: true,
+                                                                    fetch_busy: model_fetch_busy,
+                                                                    this_fetch_busy,
+                                                                },
+                                                            );
+                                                            card_model_fetch = model_edit.fetch_requested;
+                                                        });
+                                                    settings_divider(ui);
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .px(14)
                                                         .py(10)
                                                         .items_center()
                                                         .gap(12)
                                                         .children(|ui| {
-                                                            ui.column().w_fill().gap(4).children(|ui| {
+                                                            ui.column().w_fill().gap(8).children(|ui| {
+                                                                ui.text("默认模型")
+                                                                    .text_size(14)
+                                                                    .text_color(TEXT);
+                                                                ui.text("未临时切换时使用该模型")
+                                                                    .text_size(12)
+                                                                    .text_color(SUBTEXT.alpha(0.7));
+                                                            });
+                                                            if ui.with_theme(control_theme, |ui| {
+                                                                ui.select(
+                                                                    &mut default_card_model,
+                                                                    &default_card_model_options,
+                                                                )
+                                                                .w(SETTINGS_CONTROL_WIDTH)
+                                                                .changed()
+                                                            }) {
+                                                                default_card_model_changed = true;
+                                                            }
+                                                        });
+                                                    settings_divider(ui);
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .px(14)
+                                                        .py(11)
+                                                        .items_center()
+                                                        .gap(12)
+                                                        .children(|ui| {
+                                                            ui.column().w_fill().gap(8).children(|ui| {
                                                                 ui.text("支持粒度")
                                                                     .text_size(14)
                                                                     .text_color(TEXT);
                                                                 ui.text("参数面板动态显示勾选的粒度")
                                                                     .text_size(12)
-                                                                    .text_color(SUBTEXT);
+                                                                    .text_color(SUBTEXT.alpha(0.7));
                                                             });
                                                             card_granularity_click =
                                                                 settings_granularity_chips(
@@ -9299,18 +10662,27 @@ impl Workbench {
                                                         .items_center()
                                                         .gap(8)
                                                         .children(|ui| {
-                                                            ui.text(if busy {
-                                                                "正在测试连接…"
+                                                            let status_text = if this_fetch_busy {
+                                                                "正在获取模型…".to_string()
+                                                            } else if busy {
+                                                                "正在测试连接…".to_string()
                                                             } else {
-                                                                "密钥仅保存在系统凭据管理器中"
-                                                            })
-                                                            .text_size(13)
-                                                            .text_color(if busy {
+                                                                card_notice.clone().unwrap_or_else(|| {
+                                                                    "密钥仅保存在系统凭据管理器中".into()
+                                                                })
+                                                            };
+                                                            let status_color = if this_fetch_busy || busy {
                                                                 ACCENT
+                                                            } else if card_notice.is_some() {
+                                                                settings_notice_color(&status_text)
                                                             } else {
                                                                 SUBTEXT
-                                                            });
-                                                            ui.spacer();
+                                                            };
+                                                            ui.text(status_text)
+                                                                .text_size(13)
+                                                                .text_color(status_color)
+                                                                .line_clamp(1)
+                                                                .w_fill();
                                                             if ui.with_theme(btn_theme, |ui| {
                                                                 ui.button("测试连接")
                                                                     .icon(IconName::Link)
@@ -9358,6 +10730,32 @@ impl Workbench {
                                                 self.store.state.channels[index].base_url = endpoint;
                                                 self.store.persist();
                                             }
+                                            if let Some(removed) = model_edit.removed.first() {
+                                                self.request_delete(DeleteTarget::ChannelModel {
+                                                    channel_id: channel_id.clone(),
+                                                    model: removed.clone(),
+                                                });
+                                            }
+                                            for added in model_edit.added {
+                                                self.add_channel_model(&channel_id, &added);
+                                            }
+                                            if model_edit.add_requested
+                                                && self.add_channel_model(&channel_id, &model_input)
+                                            {
+                                                model_input.clear();
+                                            }
+                                            self.channel_model_inputs
+                                                .insert(channel_id.clone(), model_input);
+                                            if default_card_model_changed {
+                                                let channel = &mut self.store.state.channels[index];
+                                                if channel.contains_model(&default_card_model) {
+                                                    channel.model = default_card_model;
+                                                    if self.channel == channel.name {
+                                                        self.model = channel.model.clone();
+                                                    }
+                                                    self.save();
+                                                }
+                                            }
                                             if let Some(target) = card_granularity_click {
                                                 let mut next = self.store.state.channels[index]
                                                     .supported_granularities();
@@ -9375,7 +10773,10 @@ impl Workbench {
                                                 self.show_key_dialog = true;
                                             }
                                             if test_connection && !self.connection_busy {
-                                                self.start_connection_test(channel);
+                                                self.start_connection_test(channel.clone());
+                                            }
+                                            if card_model_fetch && !self.model_fetch_busy {
+                                                self.start_channel_model_fetch(&channel);
                                             }
                                         }
                                     });
@@ -9399,13 +10800,13 @@ impl Workbench {
                                                     ui.icon(IconName::Shield)
                                                         .size(18)
                                                         .text_color(GREEN);
-                                                    ui.column().w_fill().gap(4).children(|ui| {
+                                                    ui.column().w_fill().gap(8).children(|ui| {
                                                         ui.text("密钥安全")
                                                             .text_size(15)
                                                             .text_color(TEXT);
                                                         ui.text("API Key 只写入系统凭据管理器，不会进入 JSON、SQLite 或项目导出包。")
                                                             .text_size(13)
-                                                            .text_color(SUBTEXT);
+                                                            .text_color(SUBTEXT.alpha(0.7));
                                                     });
                                                 });
                                         });
@@ -9425,53 +10826,45 @@ impl Workbench {
             toggle_granularity_in_list(&mut self.interface_granularities, &target);
         }
         if add_interface {
-            let name = self.interface_name.trim().to_string();
-            let model = self.interface_model.trim().to_string();
-            let base_url = self.interface_url.trim().to_string();
-            if name.is_empty() || model.is_empty() || base_url.is_empty() {
-                self.settings_notice = Some("请填写接口名称、模型名称和接口地址".into());
-            } else if self
-                .store
-                .state
-                .channels
-                .iter()
-                .any(|channel| channel.name == name)
-            {
-                self.settings_notice = Some("接口名称已经存在，请换一个名称".into());
-            } else {
-                let kind = if self.interface_protocol == "gemini_native" {
-                    "Gemini 原生"
-                } else {
-                    "OpenAI 兼容"
-                };
-                self.store.state.channels.push(Channel {
-                    id: Uuid::new_v4().to_string(),
-                    name: name.clone(),
-                    kind: kind.into(),
-                    base_url,
-                    model,
-                    enabled: true,
-                    protocol: self.interface_protocol.clone(),
-                    granularities: sanitize_granularities(&self.interface_granularities),
-                });
-                self.channel = name;
-                self.normalize_resolution_for_channel();
-                self.interface_name.clear();
-                self.interface_model.clear();
-                self.interface_url.clear();
-                self.interface_granularities =
-                    default_interface_granularities(&self.interface_protocol);
-                self.settings_notice = Some("接口已添加，请设置对应的 API Key".into());
-                self.save();
-            }
+            self.add_interface_from_form();
         }
         if let Some(name) = default_interface {
             self.channel = name;
+            self.normalize_model_for_channel();
             self.normalize_resolution_for_channel();
             self.save();
         }
         if let Some(id) = remove_interface_id {
             self.request_delete(DeleteTarget::Channel(id));
+        }
+        if let Some((is_img2img, value)) = storage_apply {
+            self.apply_storage_dir_input(is_img2img, &value);
+        }
+        if let Some(is_img2img) = storage_pick {
+            let current = if is_img2img {
+                self.image_to_image_storage_dir()
+            } else {
+                self.text_to_image_storage_dir()
+            };
+            let start_dir = if current.is_dir() {
+                current
+            } else {
+                default_download_dir()
+            };
+            ui.show_file_dialog(
+                if is_img2img {
+                    "storage-i2i-folder"
+                } else {
+                    "storage-t2i-folder"
+                },
+                FileDialog::open_folder()
+                    .title(if is_img2img {
+                        "选择图生图保存目录"
+                    } else {
+                        "选择文生图保存目录"
+                    })
+                    .directory(start_dir),
+            );
         }
     }
 
@@ -9484,8 +10877,9 @@ impl Workbench {
     /// 独立原生设置窗口的完整内容（在 `ui.window() == settings_window_id()` 时调用）。
     fn draw_settings_window(&mut self, ui: &mut Ui<'_>) {
         self.poll_connection();
+        self.poll_model_fetch();
         self.poll_updates(ui);
-        if self.connection_busy {
+        if self.connection_busy || self.model_fetch_busy {
             ui.request_repaint_after(Duration::from_millis(100));
         }
         if ui.key_pressed(Key::Escape) {
@@ -9493,7 +10887,24 @@ impl Workbench {
             ui.close_window();
             return;
         }
+        self.poll_storage_folder_dialogs(ui);
         self.draw_settings(ui);
+    }
+
+    fn poll_storage_folder_dialogs(&mut self, ui: &mut Ui<'_>) {
+        use cpui::FileDialogOutcome;
+        for (key, is_img2img) in [("storage-t2i-folder", false), ("storage-i2i-folder", true)] {
+            match ui.file_dialog_outcome(key) {
+                Some(FileDialogOutcome::Chosen([path])) => {
+                    self.apply_storage_dir_input(is_img2img, &path.to_string_lossy());
+                }
+                Some(FileDialogOutcome::Unavailable) => {
+                    self.settings_notice =
+                        Some("打开系统文件夹选择窗口失败，请直接输入路径后按回车".into());
+                }
+                _ => {}
+            }
+        }
     }
 
     fn draw_template_picker_window(&mut self, ui: &mut Ui<'_>) {
@@ -9797,6 +11208,8 @@ impl Workbench {
                     if ui
                         .text_input(&mut self.key_value)
                         .placeholder("API Key")
+                        .password()
+                        .revealable()
                         .autofocus()
                         .w_fill()
                         .submitted()
@@ -10011,7 +11424,9 @@ impl Workbench {
                 self.custom_ratio_w = state.last_custom_ratio_w;
                 self.custom_ratio_h = state.last_custom_ratio_h;
                 self.quantity = state.last_quantity;
+                self.normalize_model_for_channel();
                 self.normalize_resolution_for_channel();
+                self.sync_storage_dir_inputs();
                 self.refresh_size();
                 self.save();
                 self.settings_notice = Some(format!("已恢复 {}", path.display()));
@@ -10669,6 +12084,10 @@ impl Workbench {
             ui.toast(note).key("canvas-generation");
         }
         self.poll_connection();
+        self.poll_model_fetch();
+        if self.model_fetch_busy {
+            ui.request_repaint_after(Duration::from_millis(100));
+        }
         self.poll_updates(ui);
         if ui.shortcut_pressed(Shortcut::command(',')) {
             self.open_settings_window(ui);

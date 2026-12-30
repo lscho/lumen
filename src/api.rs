@@ -6,6 +6,23 @@ use serde_json::{Value, json};
 /// ureq 默认的 10 MiB 响应体上限不足以承载 4K `b64_json` 大图，放宽到 256 MiB。
 const MAX_RESPONSE_BODY: u64 = 256 * 1024 * 1024;
 
+/// 图像请求的任务类型：普通生图或 Nano Banana 3 智能分层拆解。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ImageTask {
+    #[default]
+    Generate,
+    /// 整图拆层：Layer 0 为补全遮挡后的背景底图，后续图层为透明 RGBA 前景。
+    DecomposeScene,
+    /// 单层前景二次细拆：对透明前景层继续拆分，只返回透明 RGBA 子素材图层。
+    DecomposeForeground,
+}
+
+impl ImageTask {
+    pub fn is_decompose(self) -> bool {
+        !matches!(self, Self::Generate)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageRequest {
     pub base_url: String,
@@ -14,6 +31,8 @@ pub struct ImageRequest {
     pub model: String,
     pub prompt: String,
     pub quantity: usize,
+    /// 拆层任务忽略 `quantity`，固定发送单次请求并收集返回的全部图层。
+    pub task: ImageTask,
     pub size: String,
     /// 画面比例（如 `"16:9"` 或 `"auto"`），Gemini 原生协议映射为 `imageConfig.aspectRatio`。
     pub aspect_ratio: String,
@@ -44,18 +63,28 @@ pub struct ImageResult {
 }
 
 pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
+    // 官方建议复杂图层拆解预留 300 秒以上超时；普通生图保持 180 秒不变。
+    let timeout_secs = if request.task.is_decompose() {
+        360
+    } else {
+        180
+    };
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(180)))
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
         .input_buffer_size(512 * 1024)
         .build()
         .into();
     let protocol = request.protocol.to_ascii_lowercase();
+    if request.task.is_decompose() && request.mask_png.is_some() {
+        return Err("智能分层不支持蒙版输入".into());
+    }
     if protocol.contains("gemini") {
         if request.mask_png.is_some() {
             return Err("当前 Gemini 接口不支持局部蒙版重绘".into());
         }
         generate_gemini(&agent, request)
-    } else if request.mask_png.is_some()
+    } else if request.task.is_decompose()
+        || request.mask_png.is_some()
         || request.reference_png.is_some()
         || !request.reference_images.is_empty()
     {
@@ -204,12 +233,12 @@ fn generate_openai_edit(
     let mut body = Vec::new();
     push_field(&mut body, &boundary, "model", &request.model);
     push_field(&mut body, &boundary, "prompt", &request.prompt);
-    push_field(
-        &mut body,
-        &boundary,
-        "n",
-        &request.quantity.clamp(1, 10).to_string(),
-    );
+    let edit_quantity = if request.task.is_decompose() {
+        1
+    } else {
+        request.quantity.clamp(1, 10)
+    };
+    push_field(&mut body, &boundary, "n", &edit_quantity.to_string());
     push_field(&mut body, &boundary, "size", &normalize_size(&request.size));
     if let Some(quality) = request.quality.as_deref() {
         push_field(&mut body, &boundary, "quality", quality);
@@ -313,6 +342,37 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
             }
         }));
     }
+    if request.task.is_decompose() {
+        // 拆层必须单次请求获取一次完整场景的多层结果，不能像普通批量生图那样按 quantity 重复发请求。
+        let body = json!({
+            "contents": [{ "parts": parts }],
+            "generationConfig": gemini_decompose_config(
+                &request.aspect_ratio,
+                &request.image_size,
+                request.task == ImageTask::DecomposeForeground,
+            )
+        });
+        let mut response = agent
+            .post(&endpoint)
+            .header("Content-Type", "application/json")
+            .send_json(body)
+            .map_err(|error| format_http_error(&endpoint, error))?;
+        let payload = read_body_json(
+            response
+                .body_mut()
+                .with_config()
+                .limit(MAX_RESPONSE_BODY)
+                .reader(),
+            "无法解析 Gemini 拆层返回值",
+        )?;
+        let (images, text) = parse_gemini_images(&payload);
+        if images.is_empty() {
+            let detail = text.map_or_else(String::new, |t| format!("：{t}"));
+            return Err(format!("Gemini 未返回拆层图片{detail}"));
+        }
+        return Ok(images);
+    }
+
     let body = json!({
         "contents": [{ "parts": parts }],
         "generationConfig": gemini_generation_config(&request.aspect_ratio, &request.image_size)
@@ -332,30 +392,56 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
                 .reader(),
             "无法解析 Gemini 返回值",
         )?;
-        let image = payload
-            .pointer("/candidates/0/content/parts")
-            .and_then(Value::as_array)
-            .and_then(|parts| {
-                parts.iter().find_map(|part| {
-                    let inline = part.get("inlineData")?;
-                    let data = inline.get("data")?.as_str()?;
-                    Some(ImageResult {
-                        bytes: BASE64
-                            .decode(data)
-                            .map_err(|error| format!("Gemini 图片数据无效：{error}"))
-                            .ok()?,
+        let (images, _) = parse_gemini_images(&payload);
+        let image = images
+            .into_iter()
+            .next()
+            .ok_or_else(|| "Gemini 返回中没有图片数据".to_string())?;
+        results.push(image);
+    }
+    Ok(results)
+}
+
+/// 提取 Gemini 响应中的全部非思考图片（保持 z-order 返回顺序）与首段文本说明。
+fn parse_gemini_images(payload: &Value) -> (Vec<ImageResult>, Option<String>) {
+    let mut images = Vec::new();
+    let mut first_text = None;
+    if let Some(candidates) = payload.get("candidates").and_then(Value::as_array) {
+        for candidate in candidates {
+            let Some(parts) = candidate
+                .get("content")
+                .and_then(|content| content.get("parts"))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for part in parts {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if first_text.is_none()
+                    && let Some(text) = part.get("text").and_then(Value::as_str)
+                    && !text.trim().is_empty()
+                {
+                    first_text = Some(text.trim().chars().take(160).collect());
+                }
+                if let Some(inline) = part.get("inlineData")
+                    && let Some(data) = inline.get("data").and_then(Value::as_str)
+                    && let Ok(bytes) = BASE64.decode(data)
+                {
+                    images.push(ImageResult {
+                        bytes,
                         mime_type: inline
                             .get("mimeType")
                             .and_then(Value::as_str)
                             .unwrap_or("image/png")
                             .to_string(),
-                    })
-                })
-            })
-            .ok_or_else(|| "Gemini 返回中没有图片数据".to_string())?;
-        results.push(image);
+                    });
+                }
+            }
+        }
     }
-    Ok(results)
+    (images, first_text)
 }
 
 fn parse_openai_images(agent: &ureq::Agent, payload: Value) -> Result<Vec<ImageResult>, String> {
@@ -442,6 +528,39 @@ fn gemini_generation_config(aspect_ratio: &str, image_size: &str) -> Value {
         config["imageConfig"] = Value::Object(image_config);
     }
     config
+}
+
+/// 组装 Nano Banana 3 拆层请求的 `generationConfig`：
+/// - `thinkingLevel: "HIGH"` 提升多层空间坐标对齐稳定性；
+/// - 整图拆层 `background: "AUTO"` 保证 Layer 0 不透明；单层细拆 `background: "TRANSPARENT"` 只出透明前景子层；
+/// - 比例为 `"auto"` 时省略 `aspectRatio`，由模型在图片编辑中保留输入比例；
+/// - 不传 `temperature` / `topP` / `topK` / `seed`（Banana 3 对这类采样参数会直接返回 HTTP 400）。
+fn gemini_decompose_config(aspect_ratio: &str, image_size: &str, foreground_only: bool) -> Value {
+    let mut image_config = serde_json::Map::new();
+    let aspect = aspect_ratio.trim();
+    if !aspect.is_empty() && aspect != "auto" {
+        image_config.insert("aspectRatio".into(), Value::String(aspect.to_string()));
+    }
+    let granularity = image_size.trim().to_ascii_uppercase();
+    if !granularity.is_empty() && granularity != "AUTO" {
+        image_config.insert("imageSize".into(), Value::String(granularity));
+    }
+    image_config.insert(
+        "background".into(),
+        Value::String(
+            if foreground_only {
+                "TRANSPARENT"
+            } else {
+                "AUTO"
+            }
+            .into(),
+        ),
+    );
+    json!({
+        "responseModalities": ["TEXT", "IMAGE"],
+        "thinkingConfig": { "thinkingLevel": "HIGH", "includeThoughts": false },
+        "imageConfig": Value::Object(image_config),
+    })
 }
 
 pub fn image_mime_type(filename: &str) -> &'static str {
@@ -627,6 +746,7 @@ mod tests {
             model: "gpt-image-1.5".into(),
             prompt: "大图".into(),
             quantity: 1,
+            task: ImageTask::Generate,
             size: "4096x2304".into(),
             aspect_ratio: "16:9".into(),
             image_size: "4K".into(),
@@ -662,6 +782,7 @@ mod tests {
             model: "gemini-2.5-flash-image".into(),
             prompt: "局部修改".into(),
             quantity: 1,
+            task: ImageTask::Generate,
             size: "1024x1024".into(),
             aspect_ratio: "1:1".into(),
             image_size: "1K".into(),
@@ -692,5 +813,211 @@ mod tests {
 
         let all_auto = gemini_generation_config("auto", "");
         assert!(all_auto.get("imageConfig").is_none());
+    }
+
+    type MockRequestLog = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+    fn spawn_mock_image_server(
+        response_json: String,
+        expected_requests: usize,
+    ) -> (String, MockRequestLog, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let address = listener.local_addr().unwrap();
+        let captured: MockRequestLog = Arc::new(Mutex::new(Vec::new()));
+        let captured_in_thread = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (mut stream, _) = listener.accept().expect("accept request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 16 * 1024];
+                let header_end = loop {
+                    if let Some(pos) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        return;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                };
+                let headers = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + content_length {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let body = bytes[header_end..header_end + content_length].to_vec();
+                captured_in_thread.lock().unwrap().push((headers, body));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_json}",
+                    response_json.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (format!("http://{address}"), captured, handle)
+    }
+
+    fn sample_request(base_url: String, protocol: &str, task: ImageTask) -> ImageRequest {
+        ImageRequest {
+            base_url,
+            api_key: "test-key".into(),
+            protocol: protocol.into(),
+            model: "gemini-nano-banana-3".into(),
+            prompt: "拆分为独立图层".into(),
+            quantity: 4,
+            task,
+            size: "2048x1536".into(),
+            aspect_ratio: "auto".into(),
+            image_size: "2k".into(),
+            quality: None,
+            output_format: None,
+            reference_png: Some(b"source-image".to_vec()),
+            reference_mime_type: Some("image/png".into()),
+            reference_filename: Some("source.png".into()),
+            reference_images: Vec::new(),
+            mask_png: None,
+        }
+    }
+
+    #[test]
+    fn decompose_gemini_collects_all_non_thought_layers_in_single_request() {
+        let payload = json!({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "text": "拆解说明" },
+                        { "thought": true, "inlineData": { "mimeType": "image/png", "data": BASE64.encode(b"thought") } },
+                        { "inlineData": { "mimeType": "image/png", "data": BASE64.encode(b"layer-0") } },
+                        { "inlineData": { "mimeType": "image/jpeg", "data": BASE64.encode(b"layer-1") } },
+                        { "inlineData": { "mimeType": "image/png", "data": BASE64.encode(b"layer-2") } }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        let (base_url, captured, handle) = spawn_mock_image_server(payload, 1);
+        let images = generate(sample_request(
+            base_url,
+            "gemini_native",
+            ImageTask::DecomposeScene,
+        ))
+        .expect("decompose layers");
+        handle.join().unwrap();
+
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].bytes, b"layer-0");
+        assert_eq!(images[1].bytes, b"layer-1");
+        assert_eq!(images[1].mime_type, "image/jpeg");
+        assert_eq!(images[2].bytes, b"layer-2");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1, "quantity=4 时拆层也只能发送一次请求");
+        assert!(
+            requests[0].0.starts_with(
+                "POST /v1beta/models/gemini-nano-banana-3:generateContent?key=test-key "
+            )
+        );
+        let body: Value = serde_json::from_slice(&requests[0].1).unwrap();
+        let config = &body["generationConfig"];
+        assert_eq!(config["thinkingConfig"]["thinkingLevel"], "HIGH");
+        assert_eq!(config["imageConfig"]["background"], "AUTO");
+        assert_eq!(config["imageConfig"]["imageSize"], "2K");
+        assert!(config["imageConfig"].get("aspectRatio").is_none());
+        assert!(config.get("temperature").is_none());
+        assert!(config.get("topP").is_none());
+        assert!(config.get("seed").is_none());
+    }
+
+    #[test]
+    fn decompose_foreground_sets_transparent_background_and_reports_text_errors() {
+        let (base_url, captured, handle) = spawn_mock_image_server(
+            json!({
+                "candidates": [{ "content": { "parts": [
+                    { "inlineData": { "mimeType": "image/png", "data": BASE64.encode(b"sub-a") } },
+                    { "inlineData": { "mimeType": "image/png", "data": BASE64.encode(b"sub-b") } }
+                ] } }]
+            })
+            .to_string(),
+            1,
+        );
+        let images = generate(sample_request(
+            base_url,
+            "gemini_native",
+            ImageTask::DecomposeForeground,
+        ))
+        .expect("foreground sublayers");
+        handle.join().unwrap();
+        assert_eq!(images.len(), 2);
+        let requests = captured.lock().unwrap();
+        let body: Value = serde_json::from_slice(&requests[0].1).unwrap();
+        assert_eq!(
+            body["generationConfig"]["imageConfig"]["background"],
+            "TRANSPARENT"
+        );
+
+        let (base_url, _, handle) = spawn_mock_image_server(
+            json!({
+                "candidates": [{ "content": { "parts": [{ "text": "图片过于复杂，无法拆解" }] } }]
+            })
+            .to_string(),
+            1,
+        );
+        let error = generate(sample_request(
+            base_url,
+            "gemini_native",
+            ImageTask::DecomposeScene,
+        ))
+        .unwrap_err();
+        handle.join().unwrap();
+        assert!(
+            error.contains("图片过于复杂，无法拆解"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn decompose_openai_edit_forces_n1_and_returns_all_entries() {
+        let payload = json!({
+            "data": [
+                { "b64_json": BASE64.encode(b"openai-layer-0") },
+                { "b64_json": BASE64.encode(b"openai-layer-1") }
+            ]
+        })
+        .to_string();
+        let (base_url, captured, handle) = spawn_mock_image_server(payload, 1);
+        let images = generate(sample_request(
+            base_url,
+            "openai_compatible",
+            ImageTask::DecomposeScene,
+        ))
+        .expect("openai layers");
+        handle.join().unwrap();
+        assert_eq!(images.len(), 2);
+        assert_eq!(images[0].bytes, b"openai-layer-0");
+        assert_eq!(images[1].bytes, b"openai-layer-1");
+
+        let requests = captured.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].0.starts_with("POST /v1/images/edits "));
+        let body_text = String::from_utf8_lossy(&requests[0].1);
+        assert!(body_text.contains("name=\"n\"\r\n\r\n1\r\n"));
     }
 }

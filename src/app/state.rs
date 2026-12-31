@@ -1,5 +1,4 @@
 use cpui::Bitmap;
-use cpui::Color;
 use cpui::Theme;
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
@@ -10,11 +9,14 @@ use crate::app::Page;
 use crate::app::config::ModelFetchResult;
 use crate::app::config::ModelFetchTarget;
 use crate::app::config::default_aspect_ratio;
+use crate::app::config::default_channel_max_concurrency;
 use crate::app::config::default_custom_quantity;
 use crate::app::config::default_interface_granularities;
 use crate::app::config::default_output_format;
 use crate::app::config::default_quality;
 use crate::app::config::default_resolution;
+use crate::app::config::sanitize_appearance_key;
+use crate::app::config::sanitize_concurrency;
 use crate::app::delete::DeleteTarget;
 use crate::app::windows::WindowGeometryEntry;
 use crate::canvas::CanvasAi;
@@ -29,21 +31,14 @@ use crate::redraw::LocalRedrawMode;
 use crate::redraw::LocalRedrawTool;
 use crate::storage::db::Database;
 use crate::storage::paths::load_bitmap_from_path;
+use crate::storage::paths::resolve_layer_split_dir;
 use crate::storage::paths::resolve_storage_dir;
 use crate::storage::store::Store;
-use crate::studio::generation::GenerationOutcome;
+use crate::studio::generation::GenerationBatch;
 use crate::studio::ratio::aspect_ratio_from_size;
 use crate::studio::ratio::dimensions_for_ratio_resolution_custom;
 use crate::studio::ratio::migrate_custom_ratio_parts;
-use crate::theme::ACCENT;
-use crate::theme::BG;
-use crate::theme::BORDER;
 use crate::theme::LOGO_PNG;
-use crate::theme::MUTED;
-use crate::theme::PANEL;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
 use crate::updates;
 
 impl Workbench {
@@ -95,6 +90,9 @@ impl Workbench {
             .to_string_lossy()
             .into_owned();
         let image_to_image_dir_input = resolve_storage_dir(&state.image_to_image_dir)
+            .to_string_lossy()
+            .into_owned();
+        let layer_split_dir_input = resolve_layer_split_dir(&state.layer_split_dir)
             .to_string_lossy()
             .into_owned();
         let mut workbench = Self {
@@ -163,9 +161,14 @@ impl Workbench {
             interface_model_options: Vec::new(),
             interface_protocol: "openai_compatible".into(),
             interface_granularities: default_interface_granularities("openai_compatible"),
-            channel_model_inputs: std::collections::HashMap::new(),
+            interface_default_model: String::new(),
+            interface_max_concurrency: default_channel_max_concurrency().to_string(),
+            show_interface_form: false,
+            editing_interface_id: None,
+            interface_form_notice: None,
             text_to_image_dir_input,
             image_to_image_dir_input,
+            layer_split_dir_input,
             show_template: false,
             show_prompt_editor: false,
             editing_template: None,
@@ -236,7 +239,7 @@ impl Workbench {
             project_page_notice: None,
             canvas_bitmaps: std::collections::HashMap::new(),
             history_preview_cache: Vec::new(),
-            generation_rx: None,
+            generation_batch: None,
             generation_busy: false,
             generation_status: None,
             show_key_dialog: false,
@@ -250,6 +253,8 @@ impl Workbench {
             model_fetch_busy: false,
             model_fetch_target: None,
             auto_check_update: state.auto_check_update,
+            appearance: sanitize_appearance_key(&state.appearance),
+            generation_concurrency: sanitize_concurrency(state.generation_concurrency),
             update_state: updates::state(),
             update_waker_set: false,
             update_action_error: None,
@@ -264,23 +269,19 @@ impl Workbench {
         workbench
     }
 
+    /// 深色主题（历史入口，等价于 [`crate::theme::dark_theme`]）。
     pub(crate) fn theme() -> Theme {
-        let mut t = Theme::dark()
-            .with_accent(ACCENT)
-            .with_font_size(14.0)
-            .with_radius(10.0);
-        t.background = BG;
-        t.foreground = TEXT;
-        t.surface = SURFACE;
-        t.muted = MUTED;
-        t.muted_foreground = SUBTEXT;
-        t.border = BORDER;
-        t.border_strong = Color::hex(0x585A68);
-        t.accent_foreground = Color::hex(0x201C3B);
-        t.secondary = PANEL;
-        t.secondary_foreground = TEXT;
-        t.ring = ACCENT.alpha(0.35);
-        t
+        crate::theme::dark_theme()
+    }
+
+    /// 浅色主题（与深色主题共用同一套语义令牌与字号圆角）。
+    pub(crate) fn light_theme() -> Theme {
+        crate::theme::light_theme()
+    }
+
+    /// 配置中的外观取值对应的 CPUI 外观。
+    pub(crate) fn appearance_option(&self) -> cpui::Appearance {
+        crate::app::config::appearance_from_key(&self.appearance)
     }
 
     pub(crate) fn save(&mut self) {
@@ -320,6 +321,8 @@ impl Workbench {
                 .collect();
         }
         self.store.state.auto_check_update = self.auto_check_update;
+        self.store.state.appearance = self.appearance.clone();
+        self.store.state.generation_concurrency = self.generation_concurrency;
         self.store.persist();
         self.persist_active_project();
     }
@@ -407,9 +410,14 @@ pub(crate) struct Workbench {
     pub(crate) interface_model_options: Vec<String>,
     pub(crate) interface_protocol: String,
     pub(crate) interface_granularities: Vec<String>,
-    pub(crate) channel_model_inputs: std::collections::HashMap<String, String>,
+    pub(crate) interface_default_model: String,
+    pub(crate) interface_max_concurrency: String,
+    pub(crate) show_interface_form: bool,
+    pub(crate) editing_interface_id: Option<String>,
+    pub(crate) interface_form_notice: Option<String>,
     pub(crate) text_to_image_dir_input: String,
     pub(crate) image_to_image_dir_input: String,
+    pub(crate) layer_split_dir_input: String,
     pub(crate) show_template: bool,
     pub(crate) show_prompt_editor: bool,
     pub(crate) editing_template: Option<usize>,
@@ -480,7 +488,7 @@ pub(crate) struct Workbench {
     pub(crate) project_page_notice: Option<String>,
     pub(crate) canvas_bitmaps: std::collections::HashMap<usize, Option<Bitmap>>,
     pub(crate) history_preview_cache: Vec<(PathBuf, Bitmap)>,
-    pub(crate) generation_rx: Option<Receiver<GenerationOutcome>>,
+    pub(crate) generation_batch: Option<GenerationBatch>,
     pub(crate) generation_busy: bool,
     pub(crate) generation_status: Option<String>,
     pub(crate) show_key_dialog: bool,
@@ -494,6 +502,10 @@ pub(crate) struct Workbench {
     pub(crate) model_fetch_busy: bool,
     pub(crate) model_fetch_target: Option<ModelFetchTarget>,
     pub(crate) auto_check_update: bool,
+    /// 界面外观配置：`light` / `dark` / `system`。
+    pub(crate) appearance: String,
+    /// 全局生图并发上限（1–10），与接口最大并发取较小值决定单批实际并发数。
+    pub(crate) generation_concurrency: usize,
     pub(crate) update_state: updates::UpdateState,
     pub(crate) update_waker_set: bool,
     pub(crate) update_action_error: Option<String>,

@@ -95,6 +95,22 @@ pub fn decode_image(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((width, height, rgba.into_raw()))
 }
 
+/// 宽高都不超过 16 像素：正常生图 / 拆层结果不会这么小，通常是上游安全拦截或生成失败时
+/// 返回的占位图（例如 8×6 半透明灰图）。
+pub fn is_placeholder_dimensions(width: u32, height: u32) -> bool {
+    width <= 16 && height <= 16
+}
+
+/// 若图片字节是上游常见的极小占位图，返回可直接展示给用户的失败原因。
+pub fn placeholder_image_error(bytes: &[u8]) -> Option<String> {
+    let (width, height, _) = decode_image(bytes).ok()?;
+    is_placeholder_dimensions(width, height).then(|| {
+        format!(
+            "接口返回了无效占位图（{width}×{height} 像素），通常是上游安全拦截或生成服务异常，请调整提示词后重试"
+        )
+    })
+}
+
 pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     if rgba.len()
         != (width as usize)
@@ -127,6 +143,39 @@ pub fn resize_to_canvas(rgba: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: 
         ];
     };
     image::imageops::resize(&buffer, dst_w, dst_h, image::imageops::FilterType::Lanczos3).into_raw()
+}
+
+/// 把整画布 RGBA 图层在画布内整体平移 `(dx, dy)` 像素：超出画布的部分裁掉，移出后的空位填透明。
+/// 原地尺寸不变，便于 PSD / PNG 导出与合成继续按同一主画布对齐。
+pub fn shift_layer_rgba(rgba: &[u8], width: u32, height: u32, dx: i32, dy: i32) -> Vec<u8> {
+    let (w, h) = (i64::from(width), i64::from(height));
+    let expected = (w.max(0) * h.max(0) * 4) as usize;
+    if rgba.len() != expected || w <= 0 || h <= 0 {
+        return rgba.to_vec();
+    }
+    if dx == 0 && dy == 0 {
+        return rgba.to_vec();
+    }
+    let mut out = vec![0_u8; expected];
+    let x_start = i64::from(dx).min(0).abs().max(0); // max(0, -dx)
+    let x_end = (w - i64::from(dx).max(0)).min(w);
+    let y_start = i64::from(dy).min(0).abs().max(0); // max(0, -dy)
+    let y_end = (h - i64::from(dy).max(0)).min(h);
+    if x_end <= x_start || y_end <= y_start {
+        return out;
+    }
+    let copy_bytes = ((x_end - x_start) * 4) as usize;
+    let dx64 = i64::from(dx);
+    let dy64 = i64::from(dy);
+    for sy in y_start..y_end {
+        let dst_y = sy + dy64;
+        let src_x = x_start;
+        let dst_x = src_x + dx64;
+        let src_off = ((sy * w + src_x) * 4) as usize;
+        let dst_off = ((dst_y * w + dst_x) * 4) as usize;
+        out[dst_off..dst_off + copy_bytes].copy_from_slice(&rgba[src_off..src_off + copy_bytes]);
+    }
+    out
 }
 
 fn split_focus_items(input: &str) -> Vec<String> {
@@ -398,6 +447,12 @@ pub fn build_scene_layers(
     for (index, image) in results.iter().enumerate() {
         let (w, h, rgba) = crate::layers::decode_image(&image.bytes)
             .map_err(|error| format!("第 {} 张图层解码失败：{error}", index + 1))?;
+        if is_placeholder_dimensions(w, h) {
+            return Err(format!(
+                "第 {} 张图层是无效占位图（{w}×{h} 像素），通常是上游安全拦截或生成服务异常，请重试或更换提示词",
+                index + 1
+            ));
+        }
         decoded.push((w, h, rgba));
     }
     let (master_w, master_h) = (decoded[0].0, decoded[0].1);
@@ -436,7 +491,13 @@ pub fn build_sub_layers(
 ) -> Result<Vec<SplitLayer>, String> {
     let mut raw = Vec::with_capacity(results.len());
     for image in &results {
-        raw.push(decode_image(&image.bytes)?);
+        let (w, h, rgba) = decode_image(&image.bytes)?;
+        if is_placeholder_dimensions(w, h) {
+            return Err(format!(
+                "细拆返回了无效占位图（{w}×{h} 像素），通常是上游安全拦截或生成服务异常，原图层保持不变"
+            ));
+        }
+        raw.push((w, h, rgba));
     }
     let filtered = filter_sublayers(raw, master_w, master_h);
     if filtered.len() < 2 {

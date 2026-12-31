@@ -8,7 +8,7 @@
 .
 ├── src/
 │   ├── main.rs              # 纯二进制入口：模块声明、主题/图标/Options 与启动收尾
-│   ├── theme.rs             # 深色视觉调色板常量、应用图标 LOGO_PNG、共用主题构建器
+│   ├── theme.rs             # 深 / 浅色 Palette 与 c() 动态取色、应用图标 LOGO_PNG、共用主题构建器
 │   ├── util.rs              # 跨领域小工具（图片尺寸适配等）
 │   ├── app.rs / app/        # Workbench 状态定义与初始化、配置模型、原生窗口生命周期与父子层级、顶栏外壳、删除二次确认
 │   ├── storage.rs / storage/# state.json 持久化、存储路径解析、Keychain/Credential Manager 凭据、SQLite 数据库
@@ -21,7 +21,7 @@
 │   ├── psd.rs               # PSD 文件编码与合成像素计算
 │   ├── history.rs           # 生成记录页（搜索、筛选、收藏、复用参数）
 │   ├── prompts.rs / prompts/# 提示词模板与分类 CRUD、提示词库页、模板选择器与编辑器窗口
-│   ├── settings.rs / settings/ # 设置窗口与设置页各分区、模型/粒度编辑器、API Key 窗口与备份恢复入口
+│   ├── settings.rs / settings/ # 设置窗口与设置页各分区（接口 / 通用 / 数据 / 关于）、模型/粒度编辑器、API Key 窗口与备份恢复入口
 │   ├── update_ui.rs / update_ui/ # 软件更新的视图映射、更新动作与更新弹窗/卡片 UI
 │   ├── updates.rs / updates/# 自动更新核心：检查调度、Ed25519 验签、下载与退出后安装，及三平台实现
 │   ├── api.rs               # OpenAI Images 兼容 / Gemini 原生 / 图层拆分图像请求与响应解析

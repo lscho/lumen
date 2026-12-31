@@ -4,10 +4,7 @@ use cpui::Ui;
 use crate::app::state::Workbench;
 use crate::app::window_spec::key_dialog_window_id;
 use crate::storage::credentials::CredentialStore;
-use crate::theme::GREEN;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::theme::dialog_button_theme;
 use crate::theme::dialog_input_theme;
 
@@ -42,15 +39,15 @@ impl Workbench {
             .h_fill()
             .p(20)
             .gap(10)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
                 ui.text(format!("设置「{channel_name}」的 API Key"))
                     .font_semibold()
                     .text_size(15)
-                    .text_color(TEXT);
+                    .text_color(c().text);
                 ui.text("密钥只写入系统凭据管理器，不会写入 JSON、SQLite 或项目导出包。")
                     .text_size(12)
-                    .text_color(SUBTEXT)
+                    .text_color(c().subtext)
                     .w_fill()
                     .line_clamp(2);
                 ui.with_theme(input_theme, |ui| {
@@ -67,7 +64,7 @@ impl Workbench {
                     }
                 });
                 if let Some(note) = &self.key_notice {
-                    ui.text(note).text_size(12).text_color(GREEN);
+                    ui.text(note).text_size(12).text_color(c().green);
                 }
                 ui.spacer();
                 ui.row().w_fill().justify_end().gap(10).children(|ui| {

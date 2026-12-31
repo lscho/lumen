@@ -13,16 +13,7 @@ use crate::redraw::LocalRedrawTool;
 use crate::redraw::redraw_color_swatch;
 use crate::redraw::redraw_mode_tabs;
 use crate::redraw::redraw_tool_button;
-use crate::theme::ACCENT;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::MUTED;
-use crate::theme::PANEL;
-use crate::theme::SETTINGS_DIVIDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::theme::page_input_theme;
 use crate::util::fit_image_size;
 
@@ -125,13 +116,13 @@ impl Workbench {
         let mut redo_requested = false;
         let mut clear_requested = false;
 
-        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+        ui.column().w_fill().h_fill().gap(0).bg(c().bg).children(|ui| {
                 ui.row().w_fill().h_fill().gap(0).children(|ui| {
                             ui.column()
                                 .w(left_w)
                                 .h_fill()
                                 .gap(0)
-                                .bg(SURFACE)
+                                .bg(c().surface)
                                 .children(|ui| {
                                     ui.row()
                                         .w_fill()
@@ -142,12 +133,12 @@ impl Workbench {
                                         .children(|ui| {
                                             ui.text(&file_label)
                                                 .text_size(13)
-                                                .text_color(SUBTEXT)
+                                                .text_color(c().subtext)
                                                 .line_clamp(1)
                                                 .w_fill();
                                             ui.text(format!("{bw} × {bh}"))
                                                 .text_size(13)
-                                                .text_color(SUBTEXT);
+                                                .text_color(c().subtext);
                                         });
                                     ui.column()
                                         .w_fill()
@@ -159,14 +150,14 @@ impl Workbench {
                                                 .w(stage_w)
                                                 .h(stage_h)
                                                 .rounded(10)
-                                                .bg(BG)
+                                                .bg(c().bg)
                                                 .overflow_hidden()
                                                 .children(|ui| {
                                                     ui.canvas(Sizing::FILL, Sizing::FILL)
                                                         .pointer_events_none()
                                                         .paint(|p| {
                                                             let (w, h) = p.size();
-                                                            p.rect(Rect::new(0.0, 0.0, w, h), BG);
+                                                            p.rect(Rect::new(0.0, 0.0, w, h), c().bg);
                                                             p.opaque();
                                                             let step = 20.0;
                                                             let mut x = step * 0.5;
@@ -180,7 +171,7 @@ impl Workbench {
                                                                             1.5,
                                                                             1.5,
                                                                         ),
-                                                                        Color::hex(0x282A35),
+                                                                        c().grid_dot,
                                                                     );
                                                                     y += step;
                                                                 }
@@ -238,13 +229,13 @@ impl Workbench {
                                                 });
                                         });
                                 });
-                            ui.column().w(1).h_fill().bg(SETTINGS_DIVIDER);
+                            ui.column().w(1).h_fill().bg(c().divider);
                             ui.column()
                                 .w(controls_w)
                                 .h_fill()
                                 .p(22)
                                 .gap(14)
-                                .bg(SURFACE)
+                                .bg(c().surface)
                                 .children(|ui| {
                                     if redraw_mode_tabs(ui, &mut self.local_redraw_mode) {
                                         self.local_redraw_drawing = false;
@@ -301,24 +292,24 @@ impl Workbench {
                                             });
                                         ui.column().w_fill().gap(4).children(|ui| {
                                             ui.row().w_fill().items_center().children(|ui| {
-                                                ui.text("笔刷大小").text_size(13).text_color(TEXT);
+                                                ui.text("笔刷大小").text_size(13).text_color(c().text);
                                                 ui.spacer();
                                                 ui.text(format!(
                                                     "{:.0} px",
                                                     self.local_redraw_brush_size
                                                 ))
                                                 .text_size(12)
-                                                .text_color(SUBTEXT);
+                                                .text_color(c().subtext);
                                             });
                                             ui.slider(&mut self.local_redraw_brush_size, 8.0..=200.0)
                                                 .step(1.0)
                                                 .w_fill();
                                         });
                                         let mut action_theme = ui.theme();
-                                        action_theme.surface = PANEL;
-                                        action_theme.muted = MUTED;
-                                        action_theme.border_strong = BORDER;
-                                        action_theme.foreground = TEXT;
+                                        action_theme.surface = c().panel;
+                                        action_theme.muted = c().muted;
+                                        action_theme.border_strong = c().border;
+                                        action_theme.foreground = c().text;
                                         action_theme.radius = 8.0;
                                         action_theme.control_height = 34.0;
                                         action_theme.font_size = 13.0;
@@ -366,24 +357,24 @@ impl Workbench {
                                             .p(12)
                                             .gap(4)
                                             .rounded(8)
-                                            .bg(PANEL)
-                                            .border(1, BORDER)
+                                            .bg(c().panel)
+                                            .border(1, c().border)
                                             .children(|ui| {
                                                 ui.text("整图重绘")
                                                     .text_size(13)
                                                     .font_semibold()
-                                                    .text_color(TEXT);
+                                                    .text_color(c().text);
                                                 ui.text("无需涂抹蒙版，在保持画面构图的基础上按修改要求重新生成整张图片。")
                                                     .text_size(12)
-                                                    .text_color(SUBTEXT);
+                                                    .text_color(c().subtext);
                                             });
                                     }
 
                                     ui.column().w_fill().gap(8).children(|ui| {
-                                        ui.text("模型").text_size(13).text_color(TEXT);
+                                        ui.text("模型").text_size(13).text_color(c().text);
                                         let mut select_theme = page_input_theme(ui.theme());
-                                        select_theme.surface = PANEL;
-                                        select_theme.border = BORDER;
+                                        select_theme.surface = c().panel;
+                                        select_theme.border = c().border;
                                         select_theme.control_height = 38.0;
                                         select_theme.font_size = 13.0;
                                         ui.with_theme(select_theme, |ui| {
@@ -396,10 +387,10 @@ impl Workbench {
                                     });
 
                                     ui.column().w_fill().gap(8).children(|ui| {
-                                        ui.text("修改要求").text_size(13).text_color(TEXT);
+                                        ui.text("修改要求").text_size(13).text_color(c().text);
                                         let mut input_theme = page_input_theme(ui.theme());
-                                        input_theme.surface = PANEL;
-                                        input_theme.border = BORDER;
+                                        input_theme.surface = c().panel;
+                                        input_theme.border = c().border;
                                         input_theme.font_size = 13.0;
                                         ui.with_theme(input_theme, |ui| {
                                             ui.textarea(&mut self.local_redraw_prompt)
@@ -420,27 +411,27 @@ impl Workbench {
                                             "直接基于原图生成，不使用蒙版。描述想要的风格、光影或细节变化即可。"
                                         })
                                         .text_size(12)
-                                        .text_color(SUBTEXT);
+                                        .text_color(c().subtext);
                                         if is_local && lacks_mask {
                                             ui.text("当前模型为 Gemini 接口，不支持蒙版编辑，请切换 OpenAI 兼容模型。")
                                                 .text_size(12)
-                                                .text_color(WARNING_COLOR);
+                                                .text_color(c().warning);
                                         }
                                         if self.generation_busy {
                                             ui.text("正在生成中，请稍候…")
                                                 .text_size(12)
-                                                .text_color(ACCENT);
+                                                .text_color(c().accent);
                                         }
                                     });
                                 });
                         });
-                        ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                        ui.column().w_fill().h(1).bg(c().divider);
                         ui.row()
                             .w_fill()
                             .h(footer_h)
                             .px(24)
                             .items_center()
-                            .bg(SURFACE)
+                            .bg(c().surface)
                             .children(|ui| {
                                 ui.spacer();
                                 ui.row().gap(12).items_center().children(|ui| {
@@ -448,10 +439,10 @@ impl Workbench {
                                     button_theme.control_height = 38.0;
                                     button_theme.radius = 8.0;
                                     button_theme.font_size = 13.0;
-                                    button_theme.surface = PANEL;
-                                    button_theme.muted = MUTED;
-                                    button_theme.border_strong = BORDER;
-                                    button_theme.foreground = TEXT;
+                                    button_theme.surface = c().panel;
+                                    button_theme.muted = c().muted;
+                                    button_theme.border_strong = c().border;
+                                    button_theme.foreground = c().text;
                                     if ui.with_theme(button_theme, |ui| {
                                         ui.button("取消").outline().w(88).clicked()
                                     }) {

@@ -152,6 +152,7 @@ fn studio_ratio_and_dynamic_granularity_controls_update_size_and_layout() {
             enabled: true,
             protocol: "gemini_native".into(),
             granularities: vec!["1K".into(), "2K".into()],
+            max_concurrency: 3,
         },
         Channel {
             id: "ch-b".into(),
@@ -163,6 +164,7 @@ fn studio_ratio_and_dynamic_granularity_controls_update_size_and_layout() {
             enabled: true,
             protocol: "openai_compatible".into(),
             granularities: vec!["2K".into(), "4K".into()],
+            max_concurrency: 3,
         },
     ];
     test.app.channel = "接口A".into();

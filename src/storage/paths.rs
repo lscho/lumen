@@ -22,6 +22,10 @@ impl Workbench {
         resolve_storage_dir(&self.store.state.image_to_image_dir)
     }
 
+    pub(crate) fn layer_split_storage_dir(&self) -> PathBuf {
+        resolve_layer_split_dir(&self.store.state.layer_split_dir)
+    }
+
     pub(crate) fn sync_storage_dir_inputs(&mut self) {
         self.text_to_image_dir_input = self
             .text_to_image_storage_dir()
@@ -29,6 +33,10 @@ impl Workbench {
             .into_owned();
         self.image_to_image_dir_input = self
             .image_to_image_storage_dir()
+            .to_string_lossy()
+            .into_owned();
+        self.layer_split_dir_input = self
+            .layer_split_storage_dir()
             .to_string_lossy()
             .into_owned();
     }
@@ -62,6 +70,34 @@ impl Workbench {
                         self.text_to_image_storage_dir()
                     }
                     .display()
+                ));
+                self.save();
+            }
+            Err(error) => {
+                self.settings_notice = Some(error);
+            }
+        }
+    }
+
+    /// 应用智能分层保存目录输入；空输入恢复默认（系统下载目录下的 Lumen 智能分层）。
+    pub(crate) fn apply_layer_split_dir_input(&mut self, raw: &str) {
+        match prepare_layer_split_storage_dir(raw) {
+            Ok(dir) => {
+                let default_dir = default_layer_split_dir();
+                let canonical_dir = dir.canonicalize().ok();
+                let same_as_default = dir == default_dir
+                    || (canonical_dir.is_some()
+                        && canonical_dir == default_dir.canonicalize().ok());
+                let configured = if same_as_default {
+                    String::new()
+                } else {
+                    dir.to_string_lossy().into_owned()
+                };
+                self.store.state.layer_split_dir = configured;
+                self.sync_storage_dir_inputs();
+                self.settings_notice = Some(format!(
+                    "已更新智能分层保存位置：{}",
+                    self.layer_split_storage_dir().display()
                 ));
                 self.save();
             }
@@ -224,9 +260,32 @@ pub(crate) fn resolve_storage_dir(configured: &str) -> PathBuf {
     }
 }
 
+/// 智能分层任务的默认保存目录：系统下载目录下独立的「Lumen 智能分层」文件夹。
+pub(crate) fn default_layer_split_dir() -> PathBuf {
+    default_download_dir().join("Lumen 智能分层")
+}
+
+/// 将配置值解析为智能分层任务保存目录；空配置回退到 [`default_layer_split_dir`]。
+pub(crate) fn resolve_layer_split_dir(configured: &str) -> PathBuf {
+    let dir = expand_user_path(configured);
+    if dir.as_os_str().is_empty() {
+        default_layer_split_dir()
+    } else {
+        dir
+    }
+}
+
 /// 校验并准备存储目录：自动创建缺失目录、确认是文件夹并探测可写性，避免生成完大图才发现写不进去。
 pub(crate) fn prepare_storage_dir(raw: &str) -> Result<PathBuf, String> {
-    let dir = resolve_storage_dir(raw);
+    prepare_storage_dir_at(resolve_storage_dir(raw))
+}
+
+/// 校验并准备智能分层保存目录（规则同 [`prepare_storage_dir`]）。
+pub(crate) fn prepare_layer_split_storage_dir(raw: &str) -> Result<PathBuf, String> {
+    prepare_storage_dir_at(resolve_layer_split_dir(raw))
+}
+
+fn prepare_storage_dir_at(dir: PathBuf) -> Result<PathBuf, String> {
     if dir.as_os_str().is_empty() {
         return Err("保存位置设置失败：目录不能为空".into());
     }

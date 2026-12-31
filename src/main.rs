@@ -21,32 +21,27 @@ mod util;
 #[cfg(test)]
 mod tests;
 
-use cpui::Appearance;
 use cpui::Bitmap;
 use cpui::Options;
-use cpui::Theme;
 
 use crate::app::state::Workbench;
 use crate::storage::store::app_data_dir;
-use crate::theme::ACCENT;
 use crate::theme::LOGO_PNG;
 
 fn main() -> Result<(), cpui::Error> {
+    let light = Workbench::light_theme();
     let dark = Workbench::theme();
-    let light = Theme::light()
-        .with_accent(ACCENT)
-        .with_font_size(14.0)
-        .with_radius(10.0);
     let app_icon = Bitmap::from_png(LOGO_PNG).expect("lumen-logo");
+    // 先读取本地状态，让启动外观（浅色 / 深色 / 跟随系统）在首个窗口创建前即生效。
+    let workbench = Workbench::new(app_data_dir());
     let options = Options::new("Lumen · AI 生图工作台")
         .size(1440, 920)
         .min_size(980, 680)
-        .appearance(Appearance::Dark)
+        .appearance(workbench.appearance_option())
         .themes(light, dark)
         .icon(app_icon)
         .app_id("ai.lumen.workbench")
         .locale(cpui::Locale::zh_cn());
-    let workbench = Workbench::new(app_data_dir());
     updates::start(workbench.auto_check_update);
     let result = cpui::run(options, workbench);
     if result.is_ok() {

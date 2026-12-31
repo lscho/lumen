@@ -5,6 +5,7 @@ use crate::app::delete::DeleteTarget;
 use crate::app::window_spec::canvas_ai_window_id;
 use crate::app::window_spec::category_form_window_id;
 use crate::app::window_spec::confirm_dialog_window_id;
+use crate::app::window_spec::interface_form_window_id;
 use crate::app::window_spec::key_dialog_window_id;
 use crate::app::window_spec::preview_window_id;
 use crate::app::window_spec::project_form_window_id;
@@ -84,8 +85,8 @@ fn settings_native_window_has_no_top_right_close_button_and_isolates_key_window(
     assert!(test.is_open(win));
 
     // 侧栏分区切换正常。
-    test.click_label(win, "外观");
-    assert_eq!(test.app.settings_section, "外观");
+    test.click_label(win, "通用");
+    assert_eq!(test.app.settings_section, "通用");
 
     // API Key 是独立原生窗口（.parent(settings)）：Esc 只关闭 API Key 窗口本身。
     test.app.key_channel_id = "missing-id".into();
@@ -127,7 +128,7 @@ fn all_dialog_windows_are_native_windows_and_close_via_esc_not_top_right_x() {
         return;
     };
     let ids = secondary_window_ids();
-    assert_eq!(ids.len(), 11);
+    assert_eq!(ids.len(), 12);
 
     seed_selected_node_with_bitmap(&mut test);
     // 逐一以最小合法状态打开每个原生弹窗窗口。
@@ -148,6 +149,9 @@ fn all_dialog_windows_are_native_windows_and_close_via_esc_not_top_right_x() {
         } else if id == key_dialog_window_id() {
             test.app.show_settings = true;
             test.app.show_key_dialog = true;
+        } else if id == interface_form_window_id() {
+            test.app.show_settings = true;
+            test.app.open_interface_form(None);
         } else if id == confirm_dialog_window_id() {
             test.app
                 .request_delete(DeleteTarget::Category("场景改图".into()));
@@ -189,6 +193,50 @@ fn all_dialog_windows_are_native_windows_and_close_via_esc_not_top_right_x() {
         test.click_in(id, probe);
         assert!(test.is_open(id), "右上角出现非原生关闭行为: {id:?}");
     }
+}
+
+#[test]
+fn interface_form_window_opens_from_list_and_isolates_escape_and_parent_close() {
+    let Some(mut test) = CanvasTest::new(1440.0, 920.0) else {
+        return;
+    };
+    let settings_win = settings_window_id();
+    let form_win = interface_form_window_id();
+    test.app.settings_section = "接口".into();
+    test.app.show_settings = true;
+    for _ in 0..3 {
+        test.frame();
+    }
+    assert!(test.is_open(settings_win));
+    assert!(!test.is_open(form_win));
+
+    // 从设置页接口列表点击「添加接口」打开原生表单弹窗。
+    test.click_label(settings_win, "添加接口");
+    for _ in 0..2 {
+        test.frame();
+    }
+    assert!(test.app.show_interface_form);
+    assert!(test.is_open(form_win));
+    assert_eq!(test.app.window_options(form_win).parent, Some(settings_win));
+
+    // Esc 只关闭接口表单窗口，父设置窗口保持打开。
+    test.key_in(form_win, Key::Escape);
+    assert!(!test.app.show_interface_form);
+    assert!(!test.is_open(form_win));
+    assert!(test.app.show_settings);
+    assert!(test.is_open(settings_win));
+
+    // 再次打开表单弹窗后通过系统红灯关闭设置窗口：级联关闭表单并同步内部状态。
+    test.click_label(settings_win, "添加接口");
+    for _ in 0..2 {
+        test.frame();
+    }
+    assert!(test.is_open(form_win));
+    test.close_via_system(settings_win);
+    assert!(!test.app.show_settings);
+    assert!(!test.app.show_interface_form);
+    assert!(!test.is_open(settings_win));
+    assert!(!test.is_open(form_win));
 }
 
 #[test]

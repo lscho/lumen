@@ -2,19 +2,11 @@ pub(crate) mod ai_window;
 pub(crate) mod session;
 pub(crate) mod window;
 
+use crate::theme::c;
 use cpui::Color;
 use cpui::IconName;
 use cpui::Rect;
 use cpui::Ui;
-
-use crate::theme::ACCENT;
-use crate::theme::ACCENT_DARK;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::MUTED;
-use crate::theme::PANEL;
-use crate::theme::SUBTEXT;
-use crate::theme::TEXT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocalRedrawMode {
@@ -58,8 +50,8 @@ pub(crate) fn redraw_mode_tabs(ui: &mut Ui<'_>, mode: &mut LocalRedrawMode) -> b
         .p(4)
         .gap(4)
         .rounded(10)
-        .bg(BG)
-        .border(1, BORDER)
+        .bg(c().bg)
+        .border(1, c().border)
         .items_center()
         .children(|ui| {
             for (value, label) in [
@@ -71,10 +63,10 @@ pub(crate) fn redraw_mode_tabs(ui: &mut Ui<'_>, mode: &mut LocalRedrawMode) -> b
                 theme.radius = 7.0;
                 theme.control_height = 34.0;
                 theme.font_size = 13.0;
-                theme.secondary = PANEL;
-                theme.secondary_foreground = ACCENT;
-                theme.foreground = SUBTEXT;
-                theme.muted = MUTED;
+                theme.secondary = c().panel;
+                theme.secondary_foreground = c().accent;
+                theme.foreground = c().subtext;
+                theme.muted = c().muted;
                 let clicked = ui.with_theme(theme, |ui| {
                     ui.button(label)
                         .variant(if active {
@@ -106,18 +98,25 @@ pub(crate) fn redraw_tool_button(
             .w_fill()
             .h_fill()
             .rounded(8)
-            .bg(if active { ACCENT_DARK } else { PANEL })
-            .border(1, if active { ACCENT.alpha(0.7) } else { BORDER })
+            .bg(if active { c().accent_dark } else { c().panel })
+            .border(
+                1,
+                if active {
+                    c().accent.alpha(0.7)
+                } else {
+                    c().border
+                },
+            )
             .children(|_| {});
         let mut theme = ui.theme();
         theme.radius = 8.0;
         theme.control_height = 38.0;
         theme.font_size = 13.0;
-        theme.foreground = if active { ACCENT } else { TEXT };
+        theme.foreground = if active { c().accent } else { c().text };
         theme.muted = if active {
-            ACCENT.alpha(0.18)
+            c().accent.alpha(0.18)
         } else {
-            Color::hex(0xFFFFFF).alpha(0.06)
+            c().ghost_tint
         };
         clicked = ui.with_theme(theme, |ui| {
             ui.button(label).icon(icon).ghost().w_fill().clicked()

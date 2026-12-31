@@ -31,6 +31,10 @@ pub(crate) fn key_dialog_window_id() -> cpui::Window {
     cpui::Window::named("lumen-key-dialog")
 }
 
+pub(crate) fn interface_form_window_id() -> cpui::Window {
+    cpui::Window::named("lumen-interface-form")
+}
+
 pub(crate) fn confirm_dialog_window_id() -> cpui::Window {
     cpui::Window::named("lumen-confirm-delete")
 }
@@ -47,7 +51,7 @@ pub(crate) fn update_dialog_window_id() -> cpui::Window {
     cpui::Window::named("lumen-update")
 }
 
-pub(crate) fn secondary_window_ids() -> [cpui::Window; 11] {
+pub(crate) fn secondary_window_ids() -> [cpui::Window; 12] {
     [
         settings_window_id(),
         redraw_window_id(),
@@ -56,6 +60,7 @@ pub(crate) fn secondary_window_ids() -> [cpui::Window; 11] {
         template_picker_window_id(),
         category_form_window_id(),
         key_dialog_window_id(),
+        interface_form_window_id(),
         confirm_dialog_window_id(),
         preview_window_id(),
         canvas_ai_window_id(),
@@ -93,7 +98,7 @@ impl Workbench {
             Some(self.confirm_parent)
         } else if id == update_dialog_window_id() {
             Some(self.update_dialog_parent)
-        } else if id == key_dialog_window_id() {
+        } else if id == key_dialog_window_id() || id == interface_form_window_id() {
             Some(settings_window_id())
         } else {
             Some(cpui::Window::MAIN)
@@ -115,6 +120,8 @@ impl Workbench {
             self.category_form_open
         } else if id == key_dialog_window_id() {
             self.show_key_dialog
+        } else if id == interface_form_window_id() {
+            self.show_interface_form
         } else if id == confirm_dialog_window_id() {
             self.pending_delete.is_some()
         } else if id == update_dialog_window_id() {
@@ -188,6 +195,16 @@ impl Workbench {
                 .size(460, 250)
                 .resizable(false)
                 .centered()
+        } else if id == interface_form_window_id() {
+            Options::new(if self.editing_interface_id.is_some() {
+                "编辑接口"
+            } else {
+                "添加接口"
+            })
+            .size(640, 680)
+            .min_size(600, 540)
+            .resizable(true)
+            .centered()
         } else if id == confirm_dialog_window_id() {
             Options::new("确认删除")
                 .size(450, 205)
@@ -236,6 +253,9 @@ impl Workbench {
                 } else if id == update_dialog_window_id() {
                     // 系统更新弹窗相对父窗口（如设置窗口）居中显示，贴近原生系统提示体验。
                     ((pw - 560.0).max(16.0) * 0.5, (ph - 256.0).max(16.0) * 0.5)
+                } else if id == interface_form_window_id() {
+                    // 接口表单弹窗居中叠放在设置窗口上方，同时露出父窗口原生标题栏。
+                    ((pw - 640.0).max(32.0) * 0.5, 36.0)
                 } else {
                     (48.0, 56.0)
                 };

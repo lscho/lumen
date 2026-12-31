@@ -7,12 +7,7 @@ use crate::app::state::Workbench;
 use crate::app::window_spec::update_dialog_window_id;
 use crate::settings::settings_divider;
 use crate::settings::settings_group_heading;
-use crate::theme::ACCENT;
-use crate::theme::GREEN;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::theme::dialog_button_theme;
 use crate::theme::settings_button_theme;
 use crate::update_ui::DialogPrimary;
@@ -35,28 +30,28 @@ impl Workbench {
             updates::UpdateState::Off => (
                 "自动更新未启用".to_string(),
                 "当前构建未内置有效更新公钥，可从发布页手动下载新版本。".to_string(),
-                SUBTEXT,
+                c().subtext,
                 None,
                 None,
             ),
             updates::UpdateState::Idle => (
                 "尚未检查更新".to_string(),
                 format!("当前版本 {current_version} · {hint}"),
-                SUBTEXT,
+                c().subtext,
                 None,
                 None,
             ),
             updates::UpdateState::Checking => (
                 "正在检查更新…".to_string(),
                 "正在获取已签名的更新清单并校验签名。".to_string(),
-                ACCENT,
+                c().accent,
                 None,
                 None,
             ),
             updates::UpdateState::Latest => (
                 format!("当前已是最新版本（{current_version}）"),
                 "没有发现比当前版本更新的发布。".to_string(),
-                GREEN,
+                c().green,
                 None,
                 None,
             ),
@@ -72,33 +67,39 @@ impl Workbench {
                 } else {
                     format!("发现新版本 {version}，当前安装方式需前往发布页下载升级。")
                 };
-                (format!("发现新版本 {version}"), sub, ACCENT, preview, None)
+                (
+                    format!("发现新版本 {version}"),
+                    sub,
+                    c().accent,
+                    preview,
+                    None,
+                )
             }
             updates::UpdateState::Downloading { version, percent } => (
                 format!("正在下载新版本 {version}（{percent}%）"),
                 "下载完成后会自动核对文件大小与 Ed25519 签名。".to_string(),
-                ACCENT,
+                c().accent,
                 None,
                 Some(*percent),
             ),
             updates::UpdateState::Ready { version } => (
                 format!("新版本 {version} 已准备就绪"),
                 "更新包已通过签名校验，重启后立即完成安装。".to_string(),
-                GREEN,
+                c().green,
                 None,
                 None,
             ),
             updates::UpdateState::Failed(error) => (
                 "检查更新失败".to_string(),
                 error.clone(),
-                WARNING_COLOR,
+                c().warning,
                 None,
                 None,
             ),
             updates::UpdateState::InstallFailed(error) => (
                 "更新安装未完成".to_string(),
                 error.clone(),
-                WARNING_COLOR,
+                c().warning,
                 None,
                 None,
             ),
@@ -111,7 +112,7 @@ impl Workbench {
                 .w_fill()
                 .gap(0)
                 .rounded(12)
-                .bg(SURFACE)
+                .bg(c().surface)
                 .children(|ui| {
                     ui.row()
                         .w_fill()
@@ -121,12 +122,12 @@ impl Workbench {
                         .gap(12)
                         .children(|ui| {
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.text("自动检查更新").text_size(15).text_color(TEXT);
+                                ui.text("自动检查更新").text_size(15).text_color(c().text);
                                 ui.text(
                                     "启动后 5 秒首检，之后每 24 小时检查一次；只提醒，不自动下载。",
                                 )
                                 .text_size(13)
-                                .text_color(SUBTEXT);
+                                .text_color(c().subtext);
                             });
                             let mut enabled_switch = self.auto_check_update;
                             if ui.switch(&mut enabled_switch, "").changed() {
@@ -144,15 +145,15 @@ impl Workbench {
                         .gap(12)
                         .children(|ui| {
                             ui.column().w_fill().gap(4).children(|ui| {
-                                ui.text(&headline).text_size(15).text_color(TEXT);
+                                ui.text(&headline).text_size(15).text_color(c().text);
                                 ui.text(&subline).text_size(13).text_color(status_color);
                                 if let Some(preview) = &notes_preview {
-                                    ui.text(preview).text_size(12).text_color(SUBTEXT);
+                                    ui.text(preview).text_size(12).text_color(c().subtext);
                                 }
                                 if let Some(error) = &action_error {
                                     ui.text(format!("打开链接失败：{error}"))
                                         .text_size(12)
-                                        .text_color(WARNING_COLOR);
+                                        .text_color(c().warning);
                                 }
                             });
                             if let Some(percent) = download_percent {
@@ -160,7 +161,7 @@ impl Workbench {
                                     ui.progress(f64::from(percent) / 100.0);
                                     ui.text(format!("{percent}%"))
                                         .text_size(12)
-                                        .text_color(ACCENT);
+                                        .text_color(c().accent);
                                 });
                             }
                             ui.row().gap(8).items_center().children(|ui| {
@@ -225,7 +226,7 @@ impl Workbench {
             .h_fill()
             .p(22)
             .gap(14)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
                 ui.row().w_fill().gap(16).items_center().children(|ui| {
                     ui.column()
@@ -240,7 +241,7 @@ impl Workbench {
                         ui.text(&view.title)
                             .font_semibold()
                             .text_size(17)
-                            .text_color(TEXT)
+                            .text_color(c().text)
                             .line_clamp(2);
                         ui.text(&view.message)
                             .text_size(13)
@@ -259,7 +260,7 @@ impl Workbench {
                             ui.spinner().size(16);
                             ui.text("正在连接更新服务器…")
                                 .text_size(12)
-                                .text_color(SUBTEXT);
+                                .text_color(c().subtext);
                         });
                 }
                 if let Some(percent) = view.percent {
@@ -268,7 +269,7 @@ impl Workbench {
                             ui.progress(f64::from(percent) / 100.0).w_fill();
                             ui.text(format!("{percent}%"))
                                 .text_size(12)
-                                .text_color(ACCENT);
+                                .text_color(c().accent);
                         });
                     });
                 }
@@ -276,7 +277,7 @@ impl Workbench {
                 if let Some(error) = self.update_action_error.as_deref() {
                     ui.text(format!("打开发布页失败：{error}"))
                         .text_size(12)
-                        .text_color(WARNING_COLOR)
+                        .text_color(c().warning)
                         .line_clamp(2);
                 }
 

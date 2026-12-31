@@ -25,16 +25,16 @@
 | `src/app/shell.rs` | 顶栏 `draw_topbar`、主窗口框架 `draw_main_window`、原图预览窗口 `draw_preview_window` |
 | `src/app/delete.rs` / `src/app/delete_window.rs` | 删除二次确认功能（`delete.rs`：`DeleteTarget`、`request_delete`、`confirm_delete_details`、`perform_pending_delete` 等，不含 `Ui`）；确认删除原生窗口视图 UI（`delete_window.rs`） |
 | `src/storage/` | `store.rs`（`Store` state.json 读写与整库备份恢复、`app_data_dir`）、`paths.rs`（存储/下载目录解析展开、位图读取、存储目录设置方法）、`credentials.rs`（`CredentialStore` Keychain/Credential Manager）、`db.rs`（SQLite 历史批次与画布场景） |
-| `src/studio/` | `page.rs`（工作台 `draw_studio`）、`params.rs`（参数面板 `draw_parameter_panel`）、`widgets.rs`（比例卡片/参数 chip/结果卡片）、`ratio.rs`（纯比例像素换算）、`reference.rs`（参考图与 `@` 提及）、`channels.rs`（接口模型规范化与拉取）、`generation.rs`（生成任务、结果入库、连接测试） |
+| `src/studio/` | `page.rs`（工作台 `draw_studio`，含并发生图占位区）、`params.rs`（参数面板 `draw_parameter_panel`）、`widgets.rs`（比例卡片/参数 chip/结果卡片/占位卡片）、`ratio.rs`（纯比例像素换算）、`reference.rs`（参考图与 `@` 提及）、`channels.rs`（接口模型规范化与拉取、接口表单纯逻辑）、`generation.rs`（并发生图批次调度、结果入库、连接测试） |
 | `src/projects/` | `model.rs`（`project.json` 格式与安全校验）、`manager.rs`（项目创建/导入/切换/持久化/导出）、`ui.rs`（项目页与项目表单窗口） |
 | `src/canvas.rs` + `src/canvas/` | 画布数据模型与常量（`canvas.rs`）；纯画布逻辑（`scene.rs` 场景同步/撤销/几何命中/缩放批次、`actions.rs` 动作状态变更/原图文件保存/图片导入业务）；视图与输入适配（`view.rs` 画布表面与图层绘制、`toolbar.rs` 工具条/Dock/右键菜单、`input.rs` 快捷键/指针拖拽/文件对话框与 toast 适配） |
 | `src/redraw.rs` + `src/redraw/` | 重绘枚举与工具小部件（`redraw.rs`）；`session.rs`（蒙版笔刷/撤销重做/模型选择/提交）、`window.rs`（局部/整图重绘窗口）、`ai_window.rs`（画布 AI 窗口） |
-| `src/layer_split.rs` + `src/layer_split/` | 纯状态与类型模型（`layer_split.rs`）；纯功能会话（`session.rs` 分层/细分任务与状态轮询、`export.rs` 导出与置入画布，均接收 `cpui::Waker` 而不接收 `Ui`）；UI 视图与交互适配（`actions.rs` UI 动作分发/系统文件对话框与拖入处理、`page.rs` 智能分层页与 chip 组件） |
+| `src/layer_split.rs` + `src/layer_split/` | 纯状态与类型模型（`layer_split.rs`）；纯功能会话（`session.rs` 分层/细分任务与状态轮询、`export.rs` 导出与置入画布、`tasks.rs` 任务目录保存/历史任务列表加载/后台保存轮询与打开历史任务，均接收 `cpui::Waker` 而不接收 `Ui`）；UI 视图与交互适配（`actions.rs` UI 动作分发/系统文件对话框与拖入处理、`page.rs` 智能分层页、任务记录面板与 chip 组件） |
 | `src/prompts.rs` + `src/prompts/` | 纯分类/模板 CRUD 与分类规范化（`prompts.rs`，不含 `Ui`）；视图组件与页面（`widgets.rs` 分类行组件、`page.rs` 提示词库页、`picker.rs` 模板选择窗口、`editor.rs` 模板编辑器与分类表单窗口） |
-| `src/settings.rs` + `src/settings/` | 设置窗口、设置页骨架与各分区 `draw_settings`（`settings.rs`）；`widgets.rs`（模型编辑器/粒度 chips/目录编辑器）、`data.rs`（备份/恢复入口）、`key_dialog.rs`（API Key 窗口） |
+| `src/settings.rs` + `src/settings/` | 设置窗口、设置页骨架与各分区 `draw_settings`（`settings.rs`，「接口」分区仅展示接口列表与添加入口）；`interface_form.rs`（添加/编辑接口原生表单弹窗视图，纯表单逻辑在 `src/studio/channels.rs`）、`widgets.rs`（模型编辑器/粒度 chips/目录编辑器）、`data.rs`（备份/恢复入口）、`key_dialog.rs`（API Key 窗口） |
 | `src/history.rs` | 生成记录页 `draw_history` 与时间格式化 |
 | `src/update_ui.rs` + `src/update_ui/` | 更新弹窗纯视图映射 `update_dialog_view`/`update_ui_action` 与无 `Ui` 的更新状态流转/轮询/主按钮动作（`update_ui.rs`，返回布尔或 `UpdateWindowCommand` 交由视图执行 repaint/quit/close）；软件更新卡片与更新弹窗视图（`update_ui/window.rs`） |
-| `src/theme.rs`、`src/util.rs` | `theme.rs`：调色板常量、`LOGO_PNG` 图标字节、共用 Theme 构建器；`util.rs`：跨域小工具（图片尺寸适配、短标签） |
+| `src/theme.rs`、`src/util.rs` | `theme.rs`：深 / 浅色 `Palette` 与线程局部当前调色板 `c()`、`LOGO_PNG` 图标字节、`dark_theme`/`light_theme` 与共用局部 Theme 构建器；`util.rs`：跨域小工具（图片尺寸适配、短标签） |
 | `src/tests.rs` + `src/tests/` | 全部 `#[cfg(test)]` UI/窗口/存储/接口回归测试；多窗口离屏模拟器在 `harness.rs`，共享种子与点击辅助在 `fixtures.rs`，各域测试按模块分文件 |
 
 ### UI 层与功能层边界约定（分层红线）
@@ -63,7 +63,7 @@ CPUI 是即时模式 UI，但**功能逻辑不应依赖 `Ui`**。目录仍按领
   src/projects/model.rs src/projects/manager.rs \
   src/canvas.rs src/canvas/scene.rs src/canvas/actions.rs \
   src/redraw/session.rs \
-  src/layer_split.rs src/layer_split/session.rs src/layer_split/export.rs \
+  src/layer_split.rs src/layer_split/session.rs src/layer_split/export.rs src/layer_split/tasks.rs \
   src/prompts.rs src/update_ui.rs src/settings/data.rs \
   src/theme.rs src/util.rs
 ```
@@ -156,9 +156,9 @@ rg -n "ui\.open_window|show_file_dialog" src/
      - **多弹窗共存红线（多层叠放）**：打开子层弹窗不得关闭或隐藏父层弹窗/主窗口（如：选择提示词模板 → 新建模板 → 添加分类可多至四层同时显示）。父子关系统一由 `Workbench::dialog_parent(id)` 决定（`.parent`、定位、`window_should_be_open`、关闭级联共用），子窗口相对父窗口错层定位（`window_geometry` 记录位置，`window_options` 叠加偏移并限制在 `work_area` 内）。子弹窗不会脱离父弹窗单独存在（`window_should_be_open` 递归检查父窗口）。内部主动关窗（Esc / 取消 / 保存 / 选择填入）必须先调用 `self.close_dialog_tree(窗口ID)` 清掉本窗口及所有子层状态，再 `ui.close_window()`（CPUI 的 `ui.close_window` 级联销毁子窗口时不会回调 `close_requested`，只清自身布尔状态会导致子窗口被 `sync_windows`/`reconcile_windows` 重新打开成孤儿窗口）。
    - **删除二次确认红线**：任何实体删除（提示词分类、提示词模板、接口配置、画布选中节点，以及后续新增的任何删除类操作）**严禁直接执行删除逻辑**，必须先调用 `self.request_delete(DeleteTarget::...)` 打开原生「确认删除」窗口（`confirm_dialog_window_id()`），展示后果说明并由「取消 / 确认删除」（支持 Esc 取消、Enter 确认）二次确认后，才允许在 `perform_pending_delete` 中执行实际删除。新增删除类型时必须扩展 `src/app/delete.rs` 中的 `DeleteTarget`、`confirm_delete_details` 和 `perform_pending_delete`（确认删除窗口视图在 `src/app/delete_window.rs`）。
 4. **自绘画布**：`ui.canvas(Sizing::FILL, Sizing::FILL).paint(|p| { ... })`，画笔方法见 `docs/cpui/src/ui/painter.rs`（`p.rect`、`p.rounded`、`p.line`、`p.circle`、`p.icon`、`p.text(font, (x, y), text, color)`、`p.size()`、`p.opaque()`），`p.response()` 取交互区域结果。项目无限画布已有完整实现，优先复用其坐标变换与绘制模式。
-5. **视觉风格一致性（Lumen 深色专业风）**：
-   - 沿用 `src/theme.rs` 中的调色板常量（用 `use crate::theme::...` 导入）：`BG`(`#111216`)、`SURFACE`(`#1B1C22`)、`PANEL`(`#22232A`)、`MUTED`(`#2C2D35`)、`BORDER`(`#363842`)、`ACCENT`(`#A99BFF`)、`TEXT`(`#F2F2F5`)、`SUBTEXT`(`#A4A5B0`)、`GREEN`(`#64D5A2`)。
-   - 不要在深色界面里混入 CPUI 默认浅色主题色；容器背景用 `.bg(Color)` / `.bg_surface()` / `.bg_muted()`，文字颜色用 `.text_color(Color)`，或沿用项目已有的样式辅助函数。字号使用项目现有的 `cpui::Font::ui(...)` / `.text_sm()` 体系。
+5. **视觉风格一致性（Lumen 深 / 浅色语义令牌）**：
+   - 颜色一律通过 `crate::theme::c()` 读取语义令牌（`c().bg`、`c().surface`、`c().panel`、`c().muted`、`c().border`、`c().accent`、`c().accent_dark`、`c().text`、`c().subtext`、`c().green`、`c().green_bg`、`c().warning` 等，完整字段见 `src/theme.rs` 的 `Palette`）；`App::ui` 每帧按 `ui.theme().is_dark()` 切换线程局部调色板，深 / 浅色自动生效，**禁止在视图里写死 `Color::hex(...)`**。
+   - 新增视觉色值时同时补充 `DARK` 与 `LIGHT` 两套 `Palette` 字段，保持同一语义两套色阶一致。容器背景用 `.bg(c().xxx)`，文字颜色用 `.text_color(c().xxx)`，或沿用项目已有的样式辅助函数。字号使用项目现有的 `cpui::Font::ui(...)` / `.text_sm()` 体系。
    - 界面文案使用简体中文；应用已在 `main()` 中设置 `.locale(cpui::Locale::zh_cn())`。
    - UI 视觉布局改动前，先对照 `src/theme.rs` 调色板常量与对应业务模块中既有页面的样式、间距和字号保持一致。
 

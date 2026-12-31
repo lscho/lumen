@@ -1,4 +1,3 @@
-use cpui::Color;
 use cpui::FileDialog;
 use cpui::IconName;
 use cpui::Key;
@@ -11,14 +10,7 @@ use crate::projects::model::ProjectFormMode;
 use crate::projects::model::format_project_date;
 use crate::projects::model::is_safe_relative_asset;
 use crate::projects::model::read_project_file;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::PANEL;
-use crate::theme::SETTINGS_DIVIDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::theme::dialog_button_theme;
 use crate::theme::dialog_input_theme;
 use crate::theme::settings_button_theme;
@@ -77,187 +69,202 @@ impl Workbench {
         let mut open_dir: Option<PathBuf> = None;
         let mut notice_dismiss = false;
 
-        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
-            ui.scroll()
-                .w_fill()
-                .h_fill()
-                .px(44)
-                .pt(32)
-                .pb(40)
-                .children(|ui| {
-                    ui.column().w_fill().gap(0).children(|ui| {
-                        ui.row().w_fill().items_center().gap(20).children(|ui| {
-                            ui.column().w_fill().gap(8).children(|ui| {
-                                ui.text("WORKSPACE")
-                                    .text_size(12)
-                                    .font_semibold()
-                                    .text_color(SUBTEXT);
-                                ui.text("项目")
-                                    .font_semibold()
-                                    .text_size(34)
-                                    .text_color(TEXT);
-                                ui.text("管理你的画布项目与创作素材，每个项目独立保存在所选目录")
+        ui.column()
+            .w_fill()
+            .h_fill()
+            .gap(0)
+            .bg(c().bg)
+            .children(|ui| {
+                ui.scroll()
+                    .w_fill()
+                    .h_fill()
+                    .px(44)
+                    .pt(32)
+                    .pb(40)
+                    .children(|ui| {
+                        ui.column().w_fill().gap(0).children(|ui| {
+                            ui.row().w_fill().items_center().gap(20).children(|ui| {
+                                ui.column().w_fill().gap(8).children(|ui| {
+                                    ui.text("WORKSPACE")
+                                        .text_size(12)
+                                        .font_semibold()
+                                        .text_color(c().subtext);
+                                    ui.text("项目")
+                                        .font_semibold()
+                                        .text_size(34)
+                                        .text_color(c().text);
+                                    ui.text(
+                                        "管理你的画布项目与创作素材，每个项目独立保存在所选目录",
+                                    )
                                     .text_size(14)
-                                    .text_color(SUBTEXT);
-                            });
-                            ui.row().gap(10).items_center().children(|ui| {
-                                if ui.with_theme(btn_theme, |ui| {
-                                    ui.button("导入项目")
-                                        .icon(IconName::FolderOpen)
-                                        .outline()
-                                        .clicked()
-                                }) {
-                                    open_import = true;
-                                }
-                                if ui.with_theme(btn_theme, |ui| {
-                                    ui.button("新建项目")
-                                        .icon(IconName::Plus)
-                                        .primary()
-                                        .clicked()
-                                }) {
-                                    open_create = true;
-                                }
-                            });
-                        });
-                        ui.column().w_fill().pt(24).pb(26).children(|ui| {
-                            ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
-                        });
-
-                        if let Some(notice) = self.project_page_notice.clone() {
-                            ui.row()
-                                .w_fill()
-                                .p(12)
-                                .mb(20)
-                                .rounded(10)
-                                .bg(PANEL)
-                                .border(1, BORDER)
-                                .items_center()
-                                .gap(12)
-                                .children(|ui| {
-                                    ui.icon(IconName::Info).size(16).text_color(WARNING_COLOR);
-                                    ui.text(&notice)
-                                        .text_size(13)
-                                        .text_color(TEXT)
-                                        .w_fill()
-                                        .line_clamp(2);
+                                    .text_color(c().subtext);
+                                });
+                                ui.row().gap(10).items_center().children(|ui| {
                                     if ui.with_theme(btn_theme, |ui| {
-                                        ui.button("知道了").ghost().small().clicked()
+                                        ui.button("导入项目")
+                                            .icon(IconName::FolderOpen)
+                                            .outline()
+                                            .clicked()
                                     }) {
-                                        notice_dismiss = true;
+                                        open_import = true;
+                                    }
+                                    if ui.with_theme(btn_theme, |ui| {
+                                        ui.button("新建项目")
+                                            .icon(IconName::Plus)
+                                            .primary()
+                                            .clicked()
+                                    }) {
+                                        open_create = true;
                                     }
                                 });
-                        }
+                            });
+                            ui.column().w_fill().pt(24).pb(26).children(|ui| {
+                                ui.column().w_fill().h(1).bg(c().divider);
+                            });
 
-                        ui.flow().w_fill().gap(24).children(|ui| {
-                            // 首张卡片：新建项目
-                            let (_, new_resp) =
-                                ui.column()
+                            if let Some(notice) = self.project_page_notice.clone() {
+                                ui.row()
+                                    .w_fill()
+                                    .p(12)
+                                    .mb(20)
+                                    .rounded(10)
+                                    .bg(c().panel)
+                                    .border(1, c().border)
+                                    .items_center()
+                                    .gap(12)
+                                    .children(|ui| {
+                                        ui.icon(IconName::Info).size(16).text_color(c().warning);
+                                        ui.text(&notice)
+                                            .text_size(13)
+                                            .text_color(c().text)
+                                            .w_fill()
+                                            .line_clamp(2);
+                                        if ui.with_theme(btn_theme, |ui| {
+                                            ui.button("知道了").ghost().small().clicked()
+                                        }) {
+                                            notice_dismiss = true;
+                                        }
+                                    });
+                            }
+
+                            ui.flow().w_fill().gap(24).children(|ui| {
+                                // 首张卡片：新建项目
+                                let (_, new_resp) = ui
+                                    .column()
                                     .w(232)
                                     .p(10)
                                     .gap(0)
                                     .rounded(12)
-                                    .bg(SURFACE)
-                                    .border(1, BORDER)
+                                    .bg(c().surface)
+                                    .border(1, c().border)
                                     .children_with_response(|ui| {
                                         ui.column()
                                             .w_fill()
                                             .h(174)
                                             .rounded(8)
-                                            .bg(PANEL)
-                                            .border(1, SUBTEXT.alpha(0.45))
+                                            .bg(c().panel)
+                                            .border(1, c().subtext.alpha(0.45))
                                             .border_dashed()
                                             .items_center()
                                             .justify_center()
                                             .children(|ui| {
                                                 ui.icon(IconName::Plus)
                                                     .size(30)
-                                                    .text_color(SUBTEXT);
+                                                    .text_color(c().subtext);
                                             });
                                         ui.column().w_fill().px(4).pt(12).pb(8).gap(6).children(
                                             |ui| {
                                                 ui.text("新建项目")
                                                     .font_semibold()
                                                     .text_size(14)
-                                                    .text_color(TEXT);
+                                                    .text_color(c().text);
                                                 ui.text("从空白画布开始")
                                                     .text_size(12)
-                                                    .text_color(SUBTEXT);
+                                                    .text_color(c().subtext);
                                             },
                                         );
                                     });
-                            if new_resp.hovered() {
-                                ui.set_cursor(cpui::CursorIcon::Pointer);
-                            }
-                            if new_resp.clicked() {
-                                open_create = true;
-                            }
-
-                            for (dir, name, updated_at, cover, available) in &project_cards {
-                                let subtitle = if *available {
-                                    format!("更新于 {}", format_project_date(updated_at))
-                                } else {
-                                    "项目目录不可用".to_string()
-                                };
-                                let (_, card_resp) = ui
-                                    .column()
-                                    .w(232)
-                                    .p(10)
-                                    .gap(0)
-                                    .rounded(12)
-                                    .bg(SURFACE)
-                                    .border(1, BORDER)
-                                    .children_with_response(|ui| {
-                                        ui.column()
-                                            .w_fill()
-                                            .h(174)
-                                            .rounded(8)
-                                            .bg(Color::hex(0x0E0F12))
-                                            .border(1, BORDER)
-                                            .items_center()
-                                            .justify_center()
-                                            .children(|ui| {
-                                                if let Some(bitmap) = cover {
-                                                    let (dw, dh) =
-                                                        fit_image_size(bitmap, 210.0, 172.0);
-                                                    ui.image(bitmap).size(dw, dh).alt("项目封面");
-                                                } else {
-                                                    ui.icon(IconName::Image).size(36).text_color(
-                                                        SUBTEXT.alpha(if *available {
-                                                            0.55
-                                                        } else {
-                                                            0.25
-                                                        }),
-                                                    );
-                                                }
-                                            });
-                                        ui.column().w_fill().px(4).pt(12).pb(8).gap(6).children(
-                                            |ui| {
-                                                ui.text(name)
-                                                    .font_semibold()
-                                                    .text_size(14)
-                                                    .text_color(if *available {
-                                                        TEXT
-                                                    } else {
-                                                        SUBTEXT
-                                                    })
-                                                    .line_clamp(1);
-                                                ui.text(&subtitle)
-                                                    .text_size(12)
-                                                    .text_color(SUBTEXT);
-                                            },
-                                        );
-                                    });
-                                if card_resp.hovered() {
+                                if new_resp.hovered() {
                                     ui.set_cursor(cpui::CursorIcon::Pointer);
                                 }
-                                if card_resp.clicked() {
-                                    open_dir = Some(dir.clone());
+                                if new_resp.clicked() {
+                                    open_create = true;
                                 }
-                            }
+
+                                for (dir, name, updated_at, cover, available) in &project_cards {
+                                    let subtitle = if *available {
+                                        format!("更新于 {}", format_project_date(updated_at))
+                                    } else {
+                                        "项目目录不可用".to_string()
+                                    };
+                                    let (_, card_resp) = ui
+                                        .column()
+                                        .w(232)
+                                        .p(10)
+                                        .gap(0)
+                                        .rounded(12)
+                                        .bg(c().surface)
+                                        .border(1, c().border)
+                                        .children_with_response(|ui| {
+                                            ui.column()
+                                                .w_fill()
+                                                .h(174)
+                                                .rounded(8)
+                                                .bg(c().image_well)
+                                                .border(1, c().border)
+                                                .items_center()
+                                                .justify_center()
+                                                .children(|ui| {
+                                                    if let Some(bitmap) = cover {
+                                                        let (dw, dh) =
+                                                            fit_image_size(bitmap, 210.0, 172.0);
+                                                        ui.image(bitmap)
+                                                            .size(dw, dh)
+                                                            .alt("项目封面");
+                                                    } else {
+                                                        ui.icon(IconName::Image)
+                                                            .size(36)
+                                                            .text_color(c().subtext.alpha(
+                                                                if *available {
+                                                                    0.55
+                                                                } else {
+                                                                    0.25
+                                                                },
+                                                            ));
+                                                    }
+                                                });
+                                            ui.column()
+                                                .w_fill()
+                                                .px(4)
+                                                .pt(12)
+                                                .pb(8)
+                                                .gap(6)
+                                                .children(|ui| {
+                                                    ui.text(name)
+                                                        .font_semibold()
+                                                        .text_size(14)
+                                                        .text_color(if *available {
+                                                            c().text
+                                                        } else {
+                                                            c().subtext
+                                                        })
+                                                        .line_clamp(1);
+                                                    ui.text(&subtitle)
+                                                        .text_size(12)
+                                                        .text_color(c().subtext);
+                                                });
+                                        });
+                                    if card_resp.hovered() {
+                                        ui.set_cursor(cpui::CursorIcon::Pointer);
+                                    }
+                                    if card_resp.clicked() {
+                                        open_dir = Some(dir.clone());
+                                    }
+                                }
+                            });
                         });
                     });
-                });
-        });
+            });
 
         if notice_dismiss {
             self.project_page_notice = None;
@@ -324,12 +331,12 @@ impl Workbench {
                 .w_fill()
                 .h_fill()
                 .gap(0)
-                .bg(SURFACE)
+                .bg(c().surface)
                 .children(|ui| {
                     ui.column().w_fill().h_fill().p(22).gap(14).children(|ui| {
                         if create {
                             ui.column().w_fill().gap(8).children(|ui| {
-                                ui.text("项目名称").text_size(13).text_color(TEXT);
+                                ui.text("项目名称").text_size(13).text_color(c().text);
                                 ui.with_theme(input_theme, |ui| {
                                     ui.text_input(&mut self.project_name_input)
                                         .placeholder("请输入项目名称")
@@ -345,7 +352,7 @@ impl Workbench {
                                 "项目目录（需包含 project.json）"
                             })
                             .text_size(13)
-                            .text_color(TEXT);
+                            .text_color(c().text);
                             ui.row().w_fill().gap(10).items_center().children(|ui| {
                                 if ui.with_theme(input_theme, |ui| {
                                     ui.text_input(&mut self.project_dir_input)
@@ -375,7 +382,7 @@ impl Workbench {
                             "导入后无需移动文件，后续生成的图片与画布修改都会直接保存到该项目目录。"
                         })
                         .text_size(12)
-                        .text_color(SUBTEXT)
+                        .text_color(c().subtext)
                         .w_fill()
                         .line_clamp(2);
                         if let Some(error) = self.project_form_error.clone() {
@@ -383,17 +390,17 @@ impl Workbench {
                                 .w_fill()
                                 .p(10)
                                 .rounded(8)
-                                .bg(PANEL)
-                                .border(1, WARNING_COLOR.alpha(0.4))
+                                .bg(c().panel)
+                                .border(1, c().warning.alpha(0.4))
                                 .children(|ui| {
                                     ui.text(error)
                                         .text_size(12)
-                                        .text_color(WARNING_COLOR)
+                                        .text_color(c().warning)
                                         .w_fill();
                                 });
                         }
                     });
-                    ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                    ui.column().w_fill().h(1).bg(c().divider);
                     ui.row()
                         .w_fill()
                         .h(64)
@@ -401,7 +408,7 @@ impl Workbench {
                         .items_center()
                         .justify_end()
                         .gap(10)
-                        .bg(SURFACE)
+                        .bg(c().surface)
                         .children(|ui| {
                             if ui.with_theme(button_theme, |ui| {
                                 ui.button("取消").outline().w(84).clicked()

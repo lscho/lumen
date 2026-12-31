@@ -5,10 +5,7 @@ use cpui::Color;
 use crate::app::state::Workbench;
 use crate::app::window_spec::settings_window_id;
 use crate::app::window_spec::update_dialog_window_id;
-use crate::theme::ACCENT;
-use crate::theme::GREEN;
-use crate::theme::SUBTEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::updates;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,7 +90,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Off => UpdateDialogView {
             title: "自动更新未启用".into(),
             message: "当前构建未内置有效更新公钥，可从发布页手动下载新版本。".into(),
-            message_color: SUBTEXT,
+            message_color: c().subtext,
             show_spinner: false,
             percent: None,
             primary_label: "前往下载",
@@ -104,7 +101,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Idle => UpdateDialogView {
             title: "检查更新".into(),
             message: format!("当前版本 {current_version}，点击下方按钮检查是否有新版本。"),
-            message_color: SUBTEXT,
+            message_color: c().subtext,
             show_spinner: false,
             percent: None,
             primary_label: "检查更新",
@@ -115,7 +112,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Checking => UpdateDialogView {
             title: "正在检查更新…".into(),
             message: "正在获取已签名的更新清单并校验签名，请稍候。".into(),
-            message_color: ACCENT,
+            message_color: c().accent,
             show_spinner: true,
             percent: None,
             primary_label: "后台运行",
@@ -126,7 +123,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Latest => UpdateDialogView {
             title: "已是最新版本".into(),
             message: format!("您当前的 Lumen {current_version} 已是最新版本，无需更新。"),
-            message_color: GREEN,
+            message_color: c().green,
             show_spinner: false,
             percent: None,
             primary_label: "好",
@@ -141,7 +138,7 @@ pub(crate) fn update_dialog_view(
                     message: format!(
                         "Lumen {version} 可供下载，您现在的版本是 {current_version}。要现在下载吗？"
                     ),
-                    message_color: SUBTEXT,
+                    message_color: c().subtext,
                     show_spinner: false,
                     percent: None,
                     primary_label: "安装更新",
@@ -155,7 +152,7 @@ pub(crate) fn update_dialog_view(
                     message: format!(
                         "Lumen {version} 可供下载，您现在的版本是 {current_version}。当前安装方式需前往发布页下载新版本。"
                     ),
-                    message_color: SUBTEXT,
+                    message_color: c().subtext,
                     show_spinner: false,
                     percent: None,
                     primary_label: "前往下载",
@@ -168,7 +165,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Downloading { version, percent } => UpdateDialogView {
             title: format!("正在下载 Lumen {version}…"),
             message: "下载完成后会自动核对文件大小与签名；关闭本窗口可在后台继续下载。".into(),
-            message_color: SUBTEXT,
+            message_color: c().subtext,
             show_spinner: false,
             percent: Some(*percent),
             primary_label: "后台下载",
@@ -179,7 +176,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Ready { version } => UpdateDialogView {
             title: "新版本已准备就绪".into(),
             message: format!("Lumen {version} 已下载并通过签名校验，重启后立即完成安装。"),
-            message_color: GREEN,
+            message_color: c().green,
             show_spinner: false,
             percent: None,
             primary_label: if can_install {
@@ -198,7 +195,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::Failed(error) => UpdateDialogView {
             title: "检查更新失败".into(),
             message: error.clone(),
-            message_color: WARNING_COLOR,
+            message_color: c().warning,
             show_spinner: false,
             percent: None,
             primary_label: "重试",
@@ -209,7 +206,7 @@ pub(crate) fn update_dialog_view(
         updates::UpdateState::InstallFailed(error) => UpdateDialogView {
             title: "更新安装未完成".into(),
             message: error.clone(),
-            message_color: WARNING_COLOR,
+            message_color: c().warning,
             show_spinner: false,
             percent: None,
             primary_label: if can_install {

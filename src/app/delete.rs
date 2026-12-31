@@ -8,7 +8,6 @@ pub(crate) enum DeleteTarget {
     Category(String),
     Template(String),
     Channel(String),
-    ChannelModel { channel_id: String, model: String },
     CanvasSelection,
 }
 
@@ -18,7 +17,7 @@ impl Workbench {
             return;
         }
         self.confirm_parent = match target {
-            DeleteTarget::Channel(_) | DeleteTarget::ChannelModel { .. } => settings_window_id(),
+            DeleteTarget::Channel(_) => settings_window_id(),
             DeleteTarget::Category(_) | DeleteTarget::Template(_) => {
                 if self.show_template {
                     template_picker_window_id()
@@ -69,40 +68,15 @@ impl Workbench {
             self.show_key_dialog = false;
             self.key_value.clear();
         }
+        if self.editing_interface_id.as_deref() == Some(id) {
+            self.show_interface_form = false;
+            self.editing_interface_id = None;
+            self.interface_form_notice = None;
+            self.interface_key.clear();
+        }
         self.normalize_model_for_channel();
         self.normalize_resolution_for_channel();
         self.settings_notice = Some(format!("已删除接口：{}", removed.name));
-        self.save();
-    }
-
-    pub(crate) fn delete_channel_model(&mut self, channel_id: &str, model: &str) {
-        let Some(index) = self
-            .store
-            .state
-            .channels
-            .iter()
-            .position(|channel| channel.id == channel_id)
-        else {
-            return;
-        };
-        let current = self.store.state.channels[index].available_models();
-        if current.len() <= 1 {
-            self.settings_notice = Some("每个接口至少需要保留一个模型".into());
-            return;
-        }
-        let remaining: Vec<String> = current.into_iter().filter(|item| item != model).collect();
-        if remaining.is_empty() {
-            return;
-        }
-        let channel = &mut self.store.state.channels[index];
-        channel.models = remaining;
-        channel.model = channel.default_model();
-        let channel_name = channel.name.clone();
-        let fallback_model = channel.default_model();
-        if self.channel == channel_name && self.model == model {
-            self.model = fallback_model;
-        }
-        self.settings_notice = Some(format!("已从「{channel_name}」移除模型：{model}"));
         self.save();
     }
 
@@ -145,21 +119,6 @@ impl Workbench {
                         "该接口的配置将从列表中移除；若它是当前默认接口，将自动切换到剩余的第一个接口。".into(),
                     ))
             }
-            DeleteTarget::ChannelModel { channel_id, model } => {
-                let channel = self
-                    .store
-                    .state
-                    .channels
-                    .iter()
-                    .find(|channel| &channel.id == channel_id)?;
-                Some((
-                    format!("确定移除模型「{model}」吗？"),
-                    format!(
-                        "该模型将从接口「{}」的模型列表中移除；若它是当前模型，将自动切换到其他已配置模型。",
-                        channel.name
-                    ),
-                ))
-            }
             DeleteTarget::CanvasSelection => {
                 let count = self.canvas_scene.selected_ids.len();
                 if count == 0 {
@@ -178,9 +137,6 @@ impl Workbench {
             Some(DeleteTarget::Category(name)) => self.delete_prompt_category(&name),
             Some(DeleteTarget::Template(id)) => self.delete_prompt_template_by_id(&id),
             Some(DeleteTarget::Channel(id)) => self.delete_channel_by_id(&id),
-            Some(DeleteTarget::ChannelModel { channel_id, model }) => {
-                self.delete_channel_model(&channel_id, &model);
-            }
             Some(DeleteTarget::CanvasSelection) if !self.canvas_scene.selected_ids.is_empty() => {
                 let before = self.canvas_scene.clone();
                 self.canvas_scene.remove_selection();

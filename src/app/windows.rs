@@ -7,6 +7,7 @@ use crate::app::state::Workbench;
 use crate::app::window_spec::canvas_ai_window_id;
 use crate::app::window_spec::category_form_window_id;
 use crate::app::window_spec::confirm_dialog_window_id;
+use crate::app::window_spec::interface_form_window_id;
 use crate::app::window_spec::key_dialog_window_id;
 use crate::app::window_spec::preview_window_id;
 use crate::app::window_spec::project_form_window_id;
@@ -42,6 +43,11 @@ impl Workbench {
         } else if id == key_dialog_window_id() {
             self.show_key_dialog = false;
             self.key_notice = None;
+        } else if id == interface_form_window_id() {
+            self.show_interface_form = false;
+            self.editing_interface_id = None;
+            self.interface_form_notice = None;
+            self.interface_key.clear();
         } else if id == confirm_dialog_window_id() {
             self.pending_delete = None;
         } else if id == update_dialog_window_id() {
@@ -97,6 +103,10 @@ impl Workbench {
     pub(crate) fn close_all_dialog_states(&mut self) {
         self.show_settings = false;
         self.show_key_dialog = false;
+        self.show_interface_form = false;
+        self.editing_interface_id = None;
+        self.interface_form_notice = None;
+        self.interface_key.clear();
         self.show_local_redraw = false;
         self.local_redraw_drawing = false;
         self.show_project_form = false;
@@ -181,6 +191,8 @@ impl Workbench {
             self.draw_category_form_window(ui);
         } else if id == key_dialog_window_id() {
             self.draw_key_dialog_window(ui);
+        } else if id == interface_form_window_id() {
+            self.draw_interface_form_window(ui);
         } else if id == confirm_dialog_window_id() {
             self.draw_confirm_delete_window(ui);
         } else if id == update_dialog_window_id() {
@@ -251,6 +263,9 @@ impl App for Workbench {
     }
 
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        // 每帧同步外观（同值时 CPUI 内部早退，不会重启过渡）并让视图调色板跟随当前主题深浅。
+        ui.set_appearance(self.appearance_option());
+        crate::theme::set_dark(ui.theme().is_dark());
         if ui.window() != cpui::Window::MAIN {
             let id = ui.window();
             self.draw_secondary_window_for(id, ui);

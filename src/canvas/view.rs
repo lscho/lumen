@@ -11,12 +11,7 @@ use crate::canvas::CanvasDrag;
 use crate::canvas::CanvasNode;
 use crate::canvas::canvas_marquee;
 use crate::canvas::toolbar::canvas_icon;
-use crate::theme::ACCENT;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::theme::canvas_bar_theme;
 use crate::util::short_label;
 
@@ -90,7 +85,7 @@ impl Workbench {
             .pointer_events_none()
             .paint(|p| {
                 let (w, h) = p.size();
-                p.rect(Rect::new(0.0, 0.0, w, h), BG);
+                p.rect(Rect::new(0.0, 0.0, w, h), c().bg);
                 p.opaque();
                 let mut step = 26.0 * self.canvas_zoom;
                 while step < 17.0 {
@@ -101,10 +96,7 @@ impl Workbench {
                 while x < w {
                     let mut y = y0;
                     while y < h {
-                        p.rect(
-                            Rect::new(x - 0.75, y - 0.75, 1.5, 1.5),
-                            Color::hex(0x252731),
-                        );
+                        p.rect(Rect::new(x - 0.75, y - 0.75, 1.5, 1.5), c().canvas_dot);
                         y += step;
                     }
                     x += step;
@@ -115,13 +107,13 @@ impl Workbench {
                     p.icon(
                         IconName::Image,
                         Rect::new(w * 0.5 - 16.0, h * 0.5 - 42.0, 32.0, 32.0),
-                        SUBTEXT,
+                        c().subtext,
                     );
                     p.text(
                         font,
                         ((w - p.measure(font, msg)) * 0.5, h * 0.5 + 6.0),
                         msg,
-                        SUBTEXT,
+                        c().subtext,
                     );
                 }
             });
@@ -149,8 +141,8 @@ impl Workbench {
                         .left(r.x)
                         .top(r.y)
                         .size(r.w, r.h)
-                        .bg(SURFACE)
-                        .border(1, BORDER)
+                        .bg(c().surface)
+                        .border(1, c().border)
                         .overflow_hidden()
                         .px(8)
                         .gap(6)
@@ -161,14 +153,14 @@ impl Workbench {
                             } else {
                                 IconName::Warning
                             })
-                            .text_color(SUBTEXT);
+                            .text_color(c().subtext);
                             ui.text(if node.collapsed {
                                 &node.title
                             } else {
                                 "图片不可用"
                             })
                             .text_size(12)
-                            .text_color(TEXT)
+                            .text_color(c().text)
                             .line_clamp(1)
                             .w_fill();
                         });
@@ -181,19 +173,19 @@ impl Workbench {
             .paint(|p| {
                 for node in self.canvas_scene.selection() {
                     let r = self.canvas_node_rect(view, node);
-                    canvas_outline(p, r.inset(-1.0, -1.0), 2.0, ACCENT);
+                    canvas_outline(p, r.inset(-1.0, -1.0), 2.0, c().accent);
                     if !node.collapsed && r.w >= 64.0 && r.y > 24.0 {
                         self.paint_canvas_caption(p, node, r);
                     }
                 }
                 if let Some((x, y)) = self.canvas_resize_handle(view) {
-                    p.rounded(Rect::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, BG);
-                    p.rounded(Rect::new(x - 4.5, y - 4.5, 9.0, 9.0), 4.5, ACCENT);
+                    p.rounded(Rect::new(x - 6.0, y - 6.0, 12.0, 12.0), 6.0, c().bg);
+                    p.rounded(Rect::new(x - 4.5, y - 4.5, 9.0, 9.0), 4.5, c().accent);
                 }
                 if let Some(CanvasDrag::Marquee { start, end, .. }) = self.canvas_drag {
                     let r = canvas_marquee(start, end);
-                    p.rect(r, ACCENT.alpha(0.12));
-                    canvas_outline(p, r, 1.0, ACCENT);
+                    p.rect(r, c().accent.alpha(0.12));
+                    canvas_outline(p, r, 1.0, c().accent);
                 }
             })
     }
@@ -212,7 +204,7 @@ impl Workbench {
             let size = format!("{w} × {h}");
             let width = p.measure(font, &size);
             if available >= width + 50.0 {
-                p.text(font, (r.right() - width - 2.0, y), size, ACCENT);
+                p.text(font, (r.right() - width - 2.0, y), size, c().accent);
                 available -= width + 10.0;
             }
         }
@@ -223,8 +215,12 @@ impl Workbench {
             }
             label.push('…');
         }
-        p.icon(IconName::Image, Rect::new(r.x + 1.0, y, 14.0, 14.0), ACCENT);
-        p.text(font, (r.x + 20.0, y), label, ACCENT);
+        p.icon(
+            IconName::Image,
+            Rect::new(r.x + 1.0, y, 14.0, 14.0),
+            c().accent,
+        );
+        p.text(font, (r.x + 20.0, y), label, c().accent);
     }
 
     pub(crate) fn draw_canvas_layers(
@@ -233,7 +229,7 @@ impl Workbench {
         action: &mut Option<CanvasAction>,
     ) {
         ui.row().w_fill().items_center().children(|ui| {
-            ui.text("图层").font_semibold().text_color(TEXT);
+            ui.text("图层").font_semibold().text_color(c().text);
             ui.spacer();
             if canvas_icon(ui, IconName::Close, "关闭图层", true).clicked() {
                 ui.close_popover();
@@ -247,7 +243,7 @@ impl Workbench {
             .gap(2)
             .children(|ui| {
                 if count == 0 {
-                    ui.text("暂无图层").text_size(13).text_color(SUBTEXT);
+                    ui.text("暂无图层").text_size(13).text_color(c().subtext);
                 }
                 for node in self.canvas_scene.nodes.iter().rev() {
                     ui.key(&node.id, |ui| {

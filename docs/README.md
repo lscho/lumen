@@ -6,7 +6,7 @@
 
 | 文档 | 说明 |
 | --- | --- |
-| [生成工作台](features/studio.md) | 文生图 / 图生图、比例与分辨率、通道接入与 AI 编辑 |
+| [生成工作台与智能分层](features/studio.md) | 并发生图、比例与分辨率、通道接入、AI 编辑；智能分层拆层、分栏对比、图层拖动与 PSD / PNG / 画布导出 |
 | [无限画布与项目](features/canvas.md) | 点阵画布、图层与撤销重做、自包含项目目录 |
 | [生成记录与提示词库](features/history-and-prompts.md) | SQLite 批次筛选与复用、模板分类与多层窗口 |
 | [本地数据与隐私](features/local-data.md) | 存储方式、系统凭据库、备份与资料目录 |
@@ -16,7 +16,7 @@
 | 文档 | 说明 |
 | --- | --- |
 | [原生窗口与窗口生命周期](design/native-windows.md) | `dialog_parent`、窗口状态同步与删除二次确认 |
-| [深色视觉令牌](design/visual-tokens.md) | 主色板、语义色与可访问性策略 |
+| [视觉令牌（深色 / 浅色）](design/visual-tokens.md) | 主色板、语义色与可访问性策略 |
 | [通道能力显式声明](design/channel-capabilities.md) | 粒度与蒙版能力动态声明、协议映射 |
 | [可移植的自包含项目格式](design/project-format.md) | `project.json` + 相对 `assets/` 与旧版兼容 |
 

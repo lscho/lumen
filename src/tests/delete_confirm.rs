@@ -102,6 +102,7 @@ fn all_deletes_require_native_confirmation() {
         enabled: true,
         protocol: "openai_compatible".into(),
         granularities: default_channel_granularities(),
+        max_concurrency: 3,
     });
     test.app.settings_section = "接口".into();
     test.app.settings_query = "待删除接口".into();

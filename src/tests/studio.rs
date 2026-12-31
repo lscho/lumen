@@ -24,6 +24,7 @@ fn studio_ratio_header_shows_hint_and_more_settings_aligns_with_sections() {
         enabled: true,
         protocol: "gemini_native".into(),
         granularities: vec!["1K".into(), "2K".into(), "4K".into()],
+        max_concurrency: 3,
     }];
     test.app.channel = "接口A".into();
     test.app.page = Page::Studio;

@@ -5,9 +5,7 @@ use cpui::Ui;
 use crate::app::state::Workbench;
 use crate::canvas::CanvasAi;
 use crate::studio::ratio::size_display_text;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::theme::dialog_button_theme;
 use crate::theme::dialog_input_theme;
 use crate::util::fit_image_size;
@@ -40,7 +38,7 @@ impl Workbench {
             .h_fill()
             .p(20)
             .gap(12)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
                 if !generate
                     && let Some(node) = self.canvas_scene.primary()
@@ -49,7 +47,10 @@ impl Workbench {
                     ui.row().w_fill().items_center().gap(10).children(|ui| {
                         let (w, h) = fit_image_size(bitmap, 56.0, 48.0);
                         ui.image(bitmap).size(w, h);
-                        ui.text(&node.title).text_color(TEXT).line_clamp(1).w_fill();
+                        ui.text(&node.title)
+                            .text_color(c().text)
+                            .line_clamp(1)
+                            .w_fill();
                     });
                 }
                 ui.text(format!(
@@ -58,7 +59,7 @@ impl Workbench {
                     size_display_text(&self.size),
                     self.quantity_count()
                 ))
-                .text_color(SUBTEXT)
+                .text_color(c().subtext)
                 .text_size(12);
                 ui.with_theme(input_theme, |ui| {
                     ui.textarea(&mut self.canvas_prompt)

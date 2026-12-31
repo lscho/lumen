@@ -1,4 +1,3 @@
-use cpui::Color;
 use cpui::IconName;
 use cpui::Key;
 use cpui::Shortcut;
@@ -10,38 +9,30 @@ use std::time::Duration;
 use crate::app::Page;
 use crate::app::state::ToastLevel;
 use crate::app::state::Workbench;
-use crate::theme::ACCENT;
-use crate::theme::ACCENT_DARK;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::MUTED;
-use crate::theme::PANEL;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::update_ui::topbar_update_hint;
 use crate::util::fit_image_size;
 
 impl Workbench {
     pub(crate) fn draw_topbar(&mut self, ui: &mut Ui<'_>) {
         let base_theme = ui.theme();
-        ui.column().w_fill().gap(0).bg(SURFACE).children(|ui| {
+        ui.column().w_fill().gap(0).bg(c().surface).children(|ui| {
             ui.row()
                 .w_fill()
                 .h(70)
                 .px(28)
                 .gap(16)
                 .items_center()
-                .bg(SURFACE)
+                .bg(c().surface)
                 .children(|ui| {
                     ui.row().gap(10).items_center().children(|ui| {
                         ui.image(&self.logo).size(30, 30).alt("Lumen");
                         ui.text("LUMEN")
                             .text_size(16)
                             .font_semibold()
-                            .text_color(TEXT);
+                            .text_color(c().text);
                     });
-                    ui.column().w(1).h(32).bg(BORDER).children(|_| {});
+                    ui.column().w(1).h(32).bg(c().border).children(|_| {});
                     ui.row().gap(10).items_center().children(|ui| {
                         for (page, icon) in [
                             (Page::Studio, IconName::Sparkle),
@@ -62,8 +53,8 @@ impl Workbench {
                             nav_theme.spacing = 8.0;
                             nav_theme.font_size = 14.0;
                             let clicked = if active {
-                                nav_theme.secondary = ACCENT_DARK;
-                                nav_theme.secondary_foreground = TEXT;
+                                nav_theme.secondary = c().accent_dark;
+                                nav_theme.secondary_foreground = c().text;
                                 ui.with_theme(nav_theme, |ui| {
                                     ui.button(label)
                                         .variant(cpui::ButtonVariant::Secondary)
@@ -71,8 +62,8 @@ impl Workbench {
                                         .clicked()
                                 })
                             } else {
-                                nav_theme.muted = PANEL;
-                                nav_theme.foreground = SUBTEXT;
+                                nav_theme.muted = c().panel;
+                                nav_theme.foreground = c().subtext;
                                 ui.with_theme(nav_theme, |ui| {
                                     ui.button(label).ghost().icon(icon).clicked()
                                 })
@@ -94,8 +85,8 @@ impl Workbench {
                     );
                     if let Some(label) = update_hint {
                         let mut update_theme = base_theme;
-                        update_theme.secondary = ACCENT_DARK;
-                        update_theme.secondary_foreground = ACCENT;
+                        update_theme.secondary = c().accent_dark;
+                        update_theme.secondary_foreground = c().accent;
                         if ui.with_theme(update_theme, |ui| {
                             ui.button(label)
                                 .icon(IconName::Download)
@@ -107,10 +98,10 @@ impl Workbench {
                         }
                     }
                     let mut settings_theme = base_theme;
-                    settings_theme.surface = PANEL;
-                    settings_theme.muted = MUTED;
-                    settings_theme.foreground = SUBTEXT;
-                    settings_theme.border_strong = BORDER;
+                    settings_theme.surface = c().panel;
+                    settings_theme.muted = c().muted;
+                    settings_theme.foreground = c().subtext;
+                    settings_theme.border_strong = c().border;
                     settings_theme.radius = 8.0;
                     settings_theme.control_height = 38.0;
                     settings_theme.spacing = 8.0;
@@ -151,25 +142,25 @@ impl Workbench {
             .h_fill()
             .p(20)
             .gap(10)
-            .bg(BG)
+            .bg(c().bg)
             .children(|ui| {
                 ui.row().w_fill().items_center().gap(12).children(|ui| {
                     ui.text(&caption)
                         .font_semibold()
                         .text_size(14)
-                        .text_color(TEXT)
+                        .text_color(c().text)
                         .line_clamp(1)
                         .w_fill();
                     ui.text(format!("{bw} × {bh}"))
                         .text_size(12)
-                        .text_color(SUBTEXT);
+                        .text_color(c().subtext);
                 });
                 ui.row()
                     .w_fill()
                     .h_fill()
                     .justify_center()
                     .items_center()
-                    .bg(Color::hex(0x0E0F12))
+                    .bg(c().image_well)
                     .rounded(8)
                     .children(|ui| {
                         ui.image(&bitmap).size(dw, dh).alt(&caption);
@@ -206,7 +197,7 @@ impl Workbench {
         {
             ui.toast(note).key("canvas-generation");
         }
-        if self.poll_layer_split() {
+        if self.poll_layer_split(ui.waker()) {
             ui.request_repaint_after(Duration::from_millis(200));
         }
         self.poll_connection();

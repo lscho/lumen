@@ -3,7 +3,6 @@ use crate::app::config::Channel;
 use crate::app::config::PromptTemplate;
 use crate::app::config::default_channel_granularities;
 use crate::app::state::Workbench;
-use crate::app::window_spec::settings_window_id;
 use crate::app::window_spec::template_picker_window_id;
 use crate::canvas::CanvasNode;
 use crate::canvas::CanvasScene;
@@ -202,31 +201,41 @@ pub(super) fn multi_model_channel(
         enabled: true,
         protocol: protocol.into(),
         granularities: default_channel_granularities(),
+        max_concurrency: 3,
     }
 }
 
-pub(super) fn scroll_settings_to_label(test: &mut CanvasTest, label: &str) -> (f32, f32) {
-    let win = settings_window_id();
+pub(super) fn scroll_window_to_label(
+    test: &mut CanvasTest,
+    win: cpui::Window,
+    label: &str,
+    max_y: f32,
+) -> (f32, f32) {
     for index in 0..40 {
         let found = test
             .matching_points(win, label)
             .into_iter()
             .map(|(point, _)| point)
-            .find(|(x, y)| *x > 210.0 && *y > 110.0 && *y < 650.0);
+            .find(|(x, y)| *x > 20.0 && *y > 20.0 && *y < max_y);
         if let Some(point) = found {
             return point;
         }
-        let delta = if index < 18 { 180.0 } else { -180.0 };
-        test.scroll_in(win, (640.0, 420.0), delta);
+        let delta = if index < 18 { 160.0 } else { -160.0 };
+        test.scroll_in(win, (320.0, 320.0), delta);
     }
-    panic!("设置窗口中未找到可见标签 {label:?}");
+    panic!("窗口 {win:?} 中未找到可见标签 {label:?}");
 }
 
 pub(super) fn storage_test_png_bytes() -> Vec<u8> {
-    let bitmap = Bitmap::from_rgba(8, 6, vec![180; 8 * 6 * 4]).expect("test bitmap");
-    cpui::ClipboardImage::from_bitmap(&bitmap)
-        .map(|image| image.into_png())
-        .expect("encode png")
+    // 使用正常尺寸的渐变图，避免与上游极小占位图（8×6 灰图）冲突而被生成链路过滤。
+    let (w, h) = (64_u32, 48_u32);
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            rgba.extend_from_slice(&[(x * 4) as u8, (y * 5) as u8, 160, 255]);
+        }
+    }
+    layers::encode_png(w, h, &rgba).unwrap()
 }
 
 pub(super) fn png_dummy() -> Vec<u8> {

@@ -69,11 +69,7 @@ pub fn generate(request: ImageRequest) -> Result<Vec<ImageResult>, String> {
     } else {
         180
     };
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .input_buffer_size(512 * 1024)
-        .build()
-        .into();
+    let agent = http_agent(timeout_secs, 512 * 1024);
     let protocol = request.protocol.to_ascii_lowercase();
     if request.task.is_decompose() && request.mask_png.is_some() {
         return Err("智能分层不支持蒙版输入".into());
@@ -104,10 +100,7 @@ pub fn fetch_openai_image_models(base_url: &str, api_key: &str) -> Result<Vec<St
     if api_key.is_empty() {
         return Err("请填写 API Key".into());
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into();
+    let agent = http_agent(20, 512 * 1024);
     let endpoint = join_endpoint(base_url, "models");
     let mut response = agent
         .get(&endpoint)
@@ -115,14 +108,7 @@ pub fn fetch_openai_image_models(base_url: &str, api_key: &str) -> Result<Vec<St
         .header("Accept", "application/json")
         .call()
         .map_err(|error| format_http_error(&endpoint, error))?;
-    let payload = read_body_json(
-        response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BODY)
-            .reader(),
-        "无法解析模型列表返回值",
-    )?;
+    let payload = read_response_json(&endpoint, &mut response, "无法解析模型列表返回值")?;
     parse_openai_image_models(&payload)
 }
 
@@ -164,28 +150,21 @@ pub fn test_connection(
     protocol: &str,
     model: &str,
 ) -> Result<(), String> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(20)))
-        .build()
-        .into();
+    let agent = http_agent(20, 512 * 1024);
     if protocol.to_ascii_lowercase().contains("gemini") {
-        let endpoint = format!(
-            "{}/v1beta/models/{model}?key={api_key}",
-            base_url.trim_end_matches('/')
-        );
-        agent
+        let endpoint = join_gemini_endpoint(base_url, &format!("models/{model}"));
+        let result = agent
             .get(&endpoint)
-            .call()
-            .map(|_| ())
-            .map_err(|error| format_http_error(&endpoint, error))
+            .header("x-goog-api-key", api_key)
+            .call();
+        check_unit_response(&endpoint, result)
     } else {
         let endpoint = join_endpoint(base_url, "models");
-        agent
+        let result = agent
             .get(&endpoint)
             .header("Authorization", format!("Bearer {api_key}"))
-            .call()
-            .map(|_| ())
-            .map_err(|error| format_http_error(&endpoint, error))
+            .call();
+        check_unit_response(&endpoint, result)
     }
 }
 
@@ -213,14 +192,7 @@ fn generate_openai_generation(
         .header("Content-Type", "application/json")
         .send_json(body)
         .map_err(|error| format_http_error(&endpoint, error))?;
-    let payload = read_body_json(
-        response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BODY)
-            .reader(),
-        "无法解析图片接口返回值",
-    )?;
+    let payload = read_response_json(&endpoint, &mut response, "无法解析图片接口返回值")?;
     parse_openai_images(agent, payload)
 }
 
@@ -304,22 +276,14 @@ fn generate_openai_edit(
         )
         .send(body)
         .map_err(|error| format_http_error(&endpoint, error))?;
-    let payload = read_body_json(
-        response
-            .body_mut()
-            .with_config()
-            .limit(MAX_RESPONSE_BODY)
-            .reader(),
-        "无法解析图片编辑接口返回值",
-    )?;
+    let payload = read_response_json(&endpoint, &mut response, "无法解析图片编辑接口返回值")?;
     parse_openai_images(agent, payload)
 }
 
 fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<ImageResult>, String> {
-    let endpoint_base = request.base_url.trim_end_matches('/');
-    let endpoint = format!(
-        "{endpoint_base}/v1beta/models/{}:generateContent?key={}",
-        request.model, request.api_key
+    let endpoint = join_gemini_endpoint(
+        &request.base_url,
+        &format!("models/{}:generateContent", request.model),
     );
     let mut parts = vec![json!({ "text": &request.prompt })];
     if !request.reference_images.is_empty() {
@@ -354,17 +318,11 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
         });
         let mut response = agent
             .post(&endpoint)
+            .header("x-goog-api-key", &request.api_key)
             .header("Content-Type", "application/json")
             .send_json(body)
             .map_err(|error| format_http_error(&endpoint, error))?;
-        let payload = read_body_json(
-            response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE_BODY)
-                .reader(),
-            "无法解析 Gemini 拆层返回值",
-        )?;
+        let payload = read_response_json(&endpoint, &mut response, "无法解析 Gemini 拆层返回值")?;
         let (images, text) = parse_gemini_images(&payload);
         if images.is_empty() {
             let detail = text.map_or_else(String::new, |t| format!("：{t}"));
@@ -381,17 +339,11 @@ fn generate_gemini(agent: &ureq::Agent, request: ImageRequest) -> Result<Vec<Ima
     for _ in 0..request.quantity.clamp(1, 4) {
         let mut response = agent
             .post(&endpoint)
+            .header("x-goog-api-key", &request.api_key)
             .header("Content-Type", "application/json")
             .send_json(body.clone())
             .map_err(|error| format_http_error(&endpoint, error))?;
-        let payload = read_body_json(
-            response
-                .body_mut()
-                .with_config()
-                .limit(MAX_RESPONSE_BODY)
-                .reader(),
-            "无法解析 Gemini 返回值",
-        )?;
+        let payload = read_response_json(&endpoint, &mut response, "无法解析 Gemini 返回值")?;
         let (images, _) = parse_gemini_images(&payload);
         let image = images
             .into_iter()
@@ -473,14 +425,7 @@ fn parse_openai_images(agent: &ureq::Agent, payload: Value) -> Result<Vec<ImageR
                     .call()
                     .map_err(|error| format_http_error(url, error))?;
                 return Ok(ImageResult {
-                    bytes: read_body_bytes(
-                        response
-                            .body_mut()
-                            .with_config()
-                            .limit(MAX_RESPONSE_BODY)
-                            .reader(),
-                        "无法下载生成图片",
-                    )?,
+                    bytes: read_response_bytes(url, &mut response, "无法下载生成图片")?,
                     mime_type: "image/png".into(),
                 });
             }
@@ -499,12 +444,38 @@ fn push_field(body: &mut Vec<u8>, boundary: &str, name: &str, value: &str) {
 }
 
 fn join_endpoint(base_url: &str, path: &str) -> String {
-    let base = base_url.trim_end_matches('/');
+    let base = base_url.trim().trim_end_matches('/');
     if base.ends_with("/v1") || base.ends_with("/v1beta") {
         format!("{base}/{path}")
     } else {
         format!("{base}/v1/{path}")
     }
+}
+
+/// 拼接 Gemini 原生接口地址：
+/// - base 以 `/v1beta` 结尾时直接追加 `/{path}`；
+/// - base 以 `/v1` 结尾（按 OpenAI 习惯填写了 `/v1` 后缀）时替换为 `/v1beta/{path}`，避免 `/v1/v1beta` 双前缀 404；
+/// - 其余（如根域名或 sub2api Antigravity 专用前缀 `/antigravity`）追加 `/v1beta/{path}`。
+fn join_gemini_endpoint(base_url: &str, path: &str) -> String {
+    let base = base_url.trim().trim_end_matches('/');
+    let path = path.trim_start_matches('/');
+    if base.ends_with("/v1beta") {
+        format!("{base}/{path}")
+    } else if let Some(stripped) = base.strip_suffix("/v1") {
+        format!("{stripped}/v1beta/{path}")
+    } else {
+        format!("{base}/v1beta/{path}")
+    }
+}
+
+/// 构建带超时与较大读缓冲的 HTTP 客户端；关闭 `http_status_as_error` 以便读取非 2xx 的错误正文。
+fn http_agent(timeout_secs: u64, buffer_size: usize) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .input_buffer_size(buffer_size)
+        .http_status_as_error(false)
+        .build()
+        .into()
 }
 
 fn normalize_size(size: &str) -> String {
@@ -575,8 +546,87 @@ pub fn image_mime_type(filename: &str) -> &'static str {
     }
 }
 
-fn format_http_error(endpoint: &str, error: ureq::Error) -> String {
-    format!("请求 {endpoint} 失败：{error}")
+fn format_http_error(_endpoint: &str, error: ureq::Error) -> String {
+    format!("请求失败：{error}")
+}
+
+/// 从非 2xx 响应体提取上游返回的可读错误原因（兼容 OpenAI / Gemini / Anthropic 错误 JSON 与普通文本）。
+fn extract_upstream_error_message(bytes: &[u8]) -> Option<String> {
+    if let Ok(value) = serde_json::from_slice::<Value>(bytes)
+        && let Some(candidate) = [
+            value.pointer("/error/message").and_then(Value::as_str),
+            value.get("message").and_then(Value::as_str),
+            value.get("error").and_then(Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+    {
+        return Some(candidate.chars().take(400).collect());
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(300).collect())
+    }
+}
+
+fn read_response_bytes(
+    _endpoint: &str,
+    response: &mut ureq::http::Response<ureq::Body>,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let status = response.status();
+    let reader = response
+        .body_mut()
+        .with_config()
+        .limit(MAX_RESPONSE_BODY)
+        .reader();
+    let bytes = read_body_bytes(reader, label)?;
+    if status.is_success() {
+        return Ok(bytes);
+    }
+    let detail = extract_upstream_error_message(&bytes);
+    match detail {
+        Some(message) => Err(format!("请求失败（HTTP {status}）：{message}")),
+        None => Err(format!("请求失败（HTTP {status}）")),
+    }
+}
+
+fn read_response_json(
+    endpoint: &str,
+    response: &mut ureq::http::Response<ureq::Body>,
+    label: &str,
+) -> Result<Value, String> {
+    let bytes = read_response_bytes(endpoint, response, label)?;
+    serde_json::from_slice(&bytes).map_err(|error| format!("{label}：{error}"))
+}
+
+fn check_unit_response(
+    _endpoint: &str,
+    result: Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<(), String> {
+    let mut response = result.map_err(|error| format_http_error(_endpoint, error))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    let bytes = read_body_bytes(
+        response
+            .body_mut()
+            .with_config()
+            .limit(4 * 1024 * 1024)
+            .reader(),
+        "读取错误响应",
+    )
+    .unwrap_or_default();
+    match extract_upstream_error_message(&bytes) {
+        Some(message) => Err(format!("请求失败（HTTP {status}）：{message}")),
+        None => Err(format!("请求失败（HTTP {status}）")),
+    }
 }
 
 /// 读取响应体；macOS 下 ureq 在长时间分块读取时偶发 setsockopt EINVAL（InvalidInput），
@@ -602,11 +652,6 @@ fn read_body_bytes<R: std::io::Read>(mut reader: R, label: &str) -> Result<Vec<u
     }
 }
 
-fn read_body_json<R: std::io::Read>(reader: R, label: &str) -> Result<Value, String> {
-    let bytes = read_body_bytes(reader, label)?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("{label}：{error}"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -626,6 +671,129 @@ mod tests {
         assert_eq!(
             join_endpoint("https://example.test", "models"),
             "https://example.test/v1/models"
+        );
+    }
+
+    #[test]
+    fn joins_gemini_endpoints_without_double_v1_or_v1beta() {
+        let path = "models/gemini-nano-banana-3:generateContent";
+        for (base, expected_prefix) in [
+            (
+                "https://generativelanguage.googleapis.com",
+                "https://generativelanguage.googleapis.com/v1beta",
+            ),
+            ("https://www.damaomao.cc", "https://www.damaomao.cc/v1beta"),
+            (
+                "https://www.damaomao.cc/v1",
+                "https://www.damaomao.cc/v1beta",
+            ),
+            (
+                "https://www.damaomao.cc/v1/",
+                "https://www.damaomao.cc/v1beta",
+            ),
+            (
+                "https://www.damaomao.cc/v1beta",
+                "https://www.damaomao.cc/v1beta",
+            ),
+        ] {
+            assert_eq!(
+                join_gemini_endpoint(base, path),
+                format!("{expected_prefix}/{path}")
+            );
+        }
+        assert_eq!(
+            join_gemini_endpoint("https://www.damaomao.cc/antigravity", path),
+            format!("https://www.damaomao.cc/antigravity/v1beta/{path}")
+        );
+        assert_eq!(
+            join_gemini_endpoint("https://www.damaomao.cc/antigravity/v1beta", path),
+            format!("https://www.damaomao.cc/antigravity/v1beta/{path}")
+        );
+        assert_eq!(
+            join_gemini_endpoint("https://generativelanguage.googleapis.com", path),
+            format!("https://generativelanguage.googleapis.com/v1beta/{path}")
+        );
+    }
+
+    #[test]
+    fn http_errors_include_upstream_message_and_gemini_test_strips_v1_suffix() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+        use std::thread;
+
+        // 1) OpenAI 兼容模型列表收到 sub2api 风格的 404 JSON 时，错误详情应透传 message。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let body = serde_json::json!({
+                "error": {
+                    "message": "Images API is not supported for this platform",
+                    "type": "not_found_error"
+                }
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let err = fetch_openai_image_models(&format!("http://{address}/v1"), "sk-test")
+            .expect_err("404 must fail");
+        server.join().unwrap();
+        assert!(err.contains("HTTP 404"), "err={err}");
+        assert!(
+            err.contains("Images API is not supported for this platform"),
+            "err={err}"
+        );
+
+        // 2) Gemini 测试连接即使 base_url 填了 /v1，也应请求 /v1beta/models/... 而不是 /v1/v1beta。
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut data = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buf[..n]);
+                if data.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&data).to_string());
+            let body = r#"{"name":"models/gemini-nano-banana-3"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        test_connection(
+            &format!("http://{address}/v1"),
+            "sk-gemini-key",
+            "gemini_native",
+            "gemini-nano-banana-3",
+        )
+        .expect("200 from mock server should pass");
+        server.join().unwrap();
+        let req = rx.recv().unwrap();
+        assert!(
+            req.starts_with("GET /v1beta/models/gemini-nano-banana-3 HTTP/1.1"),
+            "req={req}"
+        );
+        assert!(
+            req.to_ascii_lowercase()
+                .contains("x-goog-api-key: sk-gemini-key"),
+            "req={req}"
         );
     }
 
@@ -931,9 +1099,19 @@ mod tests {
         let requests = captured.lock().unwrap();
         assert_eq!(requests.len(), 1, "quantity=4 时拆层也只能发送一次请求");
         assert!(
-            requests[0].0.starts_with(
-                "POST /v1beta/models/gemini-nano-banana-3:generateContent?key=test-key "
-            )
+            requests[0]
+                .0
+                .starts_with("POST /v1beta/models/gemini-nano-banana-3:generateContent "),
+            "head={}",
+            requests[0].0
+        );
+        assert!(
+            requests[0]
+                .0
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: test-key"),
+            "head={}",
+            requests[0].0
         );
         let body: Value = serde_json::from_slice(&requests[0].1).unwrap();
         let config = &body["generationConfig"];

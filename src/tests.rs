@@ -2,6 +2,7 @@
 
 mod canvas;
 mod channels;
+mod concurrency;
 mod delete_confirm;
 mod fixtures;
 mod harness;

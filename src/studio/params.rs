@@ -1,4 +1,3 @@
-use cpui::Color;
 use cpui::FileDialog;
 use cpui::IconName;
 use cpui::Key;
@@ -19,13 +18,7 @@ use crate::studio::widgets::param_chip_theme;
 use crate::studio::widgets::param_label_row;
 use crate::studio::widgets::quality_short_label;
 use crate::studio::widgets::ratio_card;
-use crate::theme::ACCENT;
-use crate::theme::GREEN;
-use crate::theme::MUTED;
-use crate::theme::SETTINGS_DIVIDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::theme::page_input_theme;
 
 impl Workbench {
@@ -38,19 +31,19 @@ impl Workbench {
 
         let base_theme = ui.theme();
         let mut control_theme = page_input_theme(base_theme);
-        control_theme.surface = Color::hex(0x24252E);
-        control_theme.border = Color::hex(0x2C2D38);
+        control_theme.surface = c().input_bg;
+        control_theme.border = c().input_border;
         control_theme.font_size = 13.0;
         control_theme.font_size_sm = 13.0;
         control_theme.control_height = 32.0;
         control_theme.control_height_sm = 32.0;
         let mut textarea_theme = control_theme;
-        textarea_theme.surface = Color::hex(0x202129);
+        textarea_theme.surface = c().inset_bg;
         textarea_theme.radius = 10.0;
 
         let mut ghost_theme = base_theme;
-        ghost_theme.foreground = SUBTEXT;
-        ghost_theme.muted = MUTED;
+        ghost_theme.foreground = c().subtext;
+        ghost_theme.muted = c().muted;
         ghost_theme.font_size = 12.0;
         ghost_theme.font_size_sm = 12.0;
 
@@ -144,7 +137,7 @@ impl Workbench {
             .w(360)
             .h(Sizing::FILL)
             .gap(0)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
                 ui.row()
                     .w_fill()
@@ -155,11 +148,11 @@ impl Workbench {
                         ui.text("生成参数")
                             .font_semibold()
                             .text_size(16)
-                            .text_color(TEXT);
+                            .text_color(c().text);
                         ui.spacer();
-                        ui.text("● 已保存").text_size(11).text_color(GREEN);
+                        ui.text("● 已保存").text_size(11).text_color(c().green);
                     });
-                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.column().w_fill().h(1).bg(c().divider);
 
                 ui.scroll()
                     .w_fill()
@@ -184,7 +177,7 @@ impl Workbench {
                         if generation_mode == 1 {
                             ui.column().w_fill().gap(8).children(|ui| {
                                 ui.row().w_fill().items_center().children(|ui| {
-                                    ui.text("参考图").text_size(12).text_color(SUBTEXT);
+                                    ui.text("参考图").text_size(12).text_color(c().subtext);
                                     ui.spacer();
                                     if ui.with_theme(ghost_theme, |ui| {
                                         ui.button("添加图片")
@@ -197,7 +190,7 @@ impl Workbench {
                                     }
                                     ui.text(format!("{}/16", reference_names.len()))
                                         .text_size(11)
-                                        .text_color(SUBTEXT.alpha(0.7))
+                                        .text_color(c().subtext.alpha(0.7))
                                         .ml(6);
                                 });
                                 if reference_names.is_empty() {
@@ -206,12 +199,12 @@ impl Workbench {
                                         .px(12)
                                         .py(12)
                                         .rounded(8)
-                                        .bg(Color::hex(0x202129))
+                                        .bg(c().inset_bg)
                                         .items_center()
                                         .children(|ui| {
                                             ui.text("添加参考图后可在提示词中 @ 引用")
                                                 .text_size(12)
-                                                .text_color(SUBTEXT.alpha(0.85));
+                                                .text_color(c().subtext.alpha(0.85));
                                         });
                                 } else {
                                     ui.column().w_fill().gap(6).children(|ui| {
@@ -222,7 +215,7 @@ impl Workbench {
                                                 .items_center()
                                                 .p(6)
                                                 .rounded(8)
-                                                .bg(Color::hex(0x202129))
+                                                .bg(c().inset_bg)
                                                 .children(|ui| {
                                                     if let Some(bitmap) =
                                                         reference_bitmaps.get(index)
@@ -231,7 +224,7 @@ impl Workbench {
                                                     }
                                                     ui.text(name.as_str())
                                                         .text_size(12)
-                                                        .text_color(TEXT)
+                                                        .text_color(c().text)
                                                         .line_clamp(1)
                                                         .w_fill();
                                                     if ui.with_theme(ghost_theme, |ui| {
@@ -264,7 +257,7 @@ impl Workbench {
                         // 提示词
                         ui.column().w_fill().gap(8).children(|ui| {
                             ui.row().w_fill().items_center().children(|ui| {
-                                ui.text("提示词").text_size(12).text_color(SUBTEXT);
+                                ui.text("提示词").text_size(12).text_color(c().subtext);
                                 ui.spacer();
                                 if ui.with_theme(ghost_theme, |ui| {
                                     ui.button("模板")
@@ -299,7 +292,7 @@ impl Workbench {
                                 ui.row().w_fill().justify_end().children(|ui| {
                                     ui.text("输入 @ 引用参考图")
                                         .text_size(11)
-                                        .text_color(SUBTEXT.alpha(0.7));
+                                        .text_color(c().subtext.alpha(0.7));
                                 });
                             }
                             if generation_mode == 1
@@ -311,8 +304,8 @@ impl Workbench {
                                     .gap(2)
                                     .p(6)
                                     .rounded(8)
-                                    .bg(Color::hex(0x24252E))
-                                    .border(1, Color::hex(0x343542))
+                                    .bg(c().input_bg)
+                                    .border(1, c().chip_border)
                                     .children(|ui| {
                                         for (index, name) in reference_names.iter().enumerate() {
                                             if !query.is_empty()
@@ -343,14 +336,14 @@ impl Workbench {
                                     .px(10)
                                     .py(6)
                                     .rounded(8)
-                                    .bg(Color::hex(0x24252E))
+                                    .bg(c().input_bg)
                                     .items_center()
                                     .gap(8)
                                     .children(|ui| {
-                                        ui.icon(IconName::Server).size(14).text_color(SUBTEXT);
+                                        ui.icon(IconName::Server).size(14).text_color(c().subtext);
                                         ui.text("尚未添加接口")
                                             .text_size(12)
-                                            .text_color(SUBTEXT)
+                                            .text_color(c().subtext)
                                             .w_fill();
                                         if ui.with_theme(ghost_theme, |ui| {
                                             ui.button("去添加").ghost().small().clicked()
@@ -387,7 +380,7 @@ impl Workbench {
                                 if shown_model_choices.is_empty() {
                                     ui.text("请先在设置中为该接口添加模型")
                                         .text_size(12)
-                                        .text_color(SUBTEXT);
+                                        .text_color(c().subtext);
                                 } else if ui.with_theme(control_theme, |ui| {
                                     ui.select(&mut model_value, &shown_model_choices)
                                         .aria_label("选择生图模型")
@@ -405,11 +398,11 @@ impl Workbench {
                                 ui.text("画面比例")
                                     .text_size(13)
                                     .font_semibold()
-                                    .text_color(TEXT);
+                                    .text_color(c().text);
                                 ui.spacer();
                                 ui.text(&ratio_hint_text)
                                     .text_size(12)
-                                    .text_color(SUBTEXT)
+                                    .text_color(c().subtext)
                                     .line_clamp(1);
                             });
                             ui.grid_cols(4).w_fill().gap(7).children(|ui| {
@@ -455,7 +448,7 @@ impl Workbench {
                                         custom_ratio_submitted = true;
                                     }
                                     ui.row().w_fill().gap(4).items_center().children(|ui| {
-                                        ui.text(":").text_size(13).text_color(SUBTEXT);
+                                        ui.text(":").text_size(13).text_color(c().subtext);
                                         let h_response = ui.with_theme(control_theme, |ui| {
                                             ui.text_input(&mut self.custom_ratio_h)
                                                 .aria_label("自定义比例高")
@@ -491,7 +484,7 @@ impl Workbench {
                                 ui.text("分辨率")
                                     .text_size(13)
                                     .font_semibold()
-                                    .text_color(TEXT);
+                                    .text_color(c().text);
                                 ui.spacer();
                                 ui.text(if size_px_text == "自动尺寸" {
                                     "由模型自动决定".to_string()
@@ -499,7 +492,7 @@ impl Workbench {
                                     format!("{size_px_text} px")
                                 })
                                 .text_size(12)
-                                .text_color(SUBTEXT);
+                                .text_color(c().subtext);
                             });
                             ui.grid_cols(4).w_fill().gap(7).children(|ui| {
                                 for res in &supported_res {
@@ -518,7 +511,7 @@ impl Workbench {
                             });
                             ui.text(format!("当前接口支持 {}", supported_res.join(" / ")))
                                 .text_size(11)
-                                .text_color(SUBTEXT.alpha(0.65));
+                                .text_color(c().subtext.alpha(0.65));
                         });
 
                         // 数量：色块选择 + 自定义输入
@@ -526,7 +519,7 @@ impl Workbench {
                             ui.text("数量")
                                 .text_size(13)
                                 .font_semibold()
-                                .text_color(TEXT);
+                                .text_color(c().text);
                             ui.grid_cols(5).w_fill().gap(6).children(|ui| {
                                 for qty in ["1 张", "2 张", "3 张", "5 张", "自定义"] {
                                     if ratio_card(
@@ -552,7 +545,7 @@ impl Workbench {
                                     }) {
                                         custom_quantity_changed = true;
                                     }
-                                    ui.text("张").text_size(11).text_color(SUBTEXT);
+                                    ui.text("张").text_size(11).text_color(c().subtext);
                                 });
                             }
                         });
@@ -575,13 +568,16 @@ impl Workbench {
                                 ui.canvas(Sizing::FILL, 22.0).pointer_events_none().paint(
                                     move |p| {
                                         let (w, h) = p.size();
-                                        let accent_or_sub =
-                                            if more_hovered { ACCENT } else { SUBTEXT };
+                                        let accent_or_sub = if more_hovered {
+                                            c().accent
+                                        } else {
+                                            c().subtext
+                                        };
                                         let label_font =
                                             cpui::Font::ui(13.0).weight(cpui::FontWeight::SEMIBOLD);
                                         let label_w = p.measure(label_font, "更多设置");
                                         let text_y = h * 0.5 - 13.0 * 0.62;
-                                        p.text(label_font, (0.0, text_y), "更多设置", TEXT);
+                                        p.text(label_font, (0.0, text_y), "更多设置", c().text);
                                         p.icon(
                                             if more_open {
                                                 IconName::ChevronUp
@@ -597,7 +593,7 @@ impl Workbench {
                                             summary_font,
                                             ((w - summary_w).max(0.0), text_y + 0.5),
                                             summary_text,
-                                            SUBTEXT,
+                                            c().subtext,
                                         );
                                     },
                                 );
@@ -666,23 +662,23 @@ impl Workbench {
                         });
                     });
 
-                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.column().w_fill().h(1).bg(c().divider);
                 ui.column().w_fill().px(18).py(14).gap(10).children(|ui| {
                     ui.row().w_fill().items_center().children(|ui| {
                         ui.text(format!("本次 {quantity} 张 · {size_px_text}"))
                             .text_size(12)
-                            .text_color(SUBTEXT);
+                            .text_color(c().subtext);
                         ui.spacer();
                         ui.text(shortcut_text)
                             .text_size(11)
-                            .text_color(SUBTEXT.alpha(0.7));
+                            .text_color(c().subtext.alpha(0.7));
                     });
                     let mut gen_theme = base_theme;
                     gen_theme.radius = 10.0;
                     gen_theme.control_height = 44.0;
                     gen_theme.font_size = 14.0;
-                    gen_theme.secondary = Color::hex(0x2C2D38);
-                    gen_theme.secondary_foreground = TEXT;
+                    gen_theme.secondary = c().input_border;
+                    gen_theme.secondary_foreground = c().text;
                     if has_channel {
                         if ui.with_theme(gen_theme, |ui| {
                             ui.button(gen_label)

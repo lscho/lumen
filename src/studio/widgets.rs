@@ -1,28 +1,20 @@
+use crate::theme::c;
 use cpui::Bitmap;
-use cpui::Color;
 use cpui::IconName;
 use cpui::Rect;
 use cpui::Sizing;
 use cpui::Theme;
 use cpui::Ui;
 
-use crate::theme::ACCENT;
-use crate::theme::ACCENT_DARK;
-use crate::theme::BORDER;
-use crate::theme::MUTED;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-
 /// 参数栏选项色块局部主题（对齐 01-studio 设计稿）：无描边深灰块，选中为柔和暗紫底 + 紫字，避免满屏亮描边。
 pub(crate) fn param_chip_theme(base: Theme, selected: bool) -> Theme {
     let mut t = base;
     t.secondary = if selected {
-        ACCENT_DARK
+        c().accent_dark
     } else {
-        Color::hex(0x24252E)
+        c().chip_idle_bg
     };
-    t.secondary_foreground = if selected { ACCENT } else { SUBTEXT };
+    t.secondary_foreground = if selected { c().accent } else { c().subtext };
     t.radius = 8.0;
     t.control_height = 32.0;
     t.control_height_sm = 32.0;
@@ -57,11 +49,11 @@ pub(crate) fn ratio_card(
     theme.font_size = font_size;
     theme.font_size_sm = font_size;
     theme.secondary = if selected {
-        Color::hex(0x2B2745)
+        c().ratio_selected_bg
     } else {
-        Color::hex(0x202129)
+        c().ratio_idle_bg
     };
-    theme.secondary_foreground = if selected { ACCENT } else { TEXT };
+    theme.secondary_foreground = if selected { c().accent } else { c().text };
     let mut clicked = false;
     ui.stack().w_fill().h(height).children(|ui| {
         let response = ui.with_theme(theme, |ui| {
@@ -78,11 +70,11 @@ pub(crate) fn ratio_card(
             .paint(move |p| {
                 let (w, h) = p.size();
                 let border_color = if selected {
-                    ACCENT
+                    c().accent
                 } else if hovered {
-                    Color::hex(0x525466)
+                    c().hover_border
                 } else {
-                    Color::hex(0x2F313C)
+                    c().idle_border
                 };
                 let mut frame = cpui::Path::new();
                 frame.rounded_rect(
@@ -96,18 +88,18 @@ pub(crate) fn ratio_card(
                 );
 
                 let icon_color = if selected {
-                    ACCENT
+                    c().accent
                 } else if hovered {
-                    TEXT
+                    c().text
                 } else {
-                    SUBTEXT
+                    c().subtext
                 };
                 let text_color = if selected {
-                    ACCENT
+                    c().accent
                 } else if hovered {
-                    TEXT
+                    c().text
                 } else {
-                    Color::hex(0xDADBE3)
+                    c().ratio_text
                 };
                 let font = cpui::Font::ui(font_size);
                 let text_w = p.measure(font, label);
@@ -162,12 +154,12 @@ pub(crate) fn ratio_card(
 /// 参数栏分组小标签行：左侧 12px 灰标签，右侧可选 11px 弱提示，不用 `ui.field` 的大白标签。
 pub(crate) fn param_label_row(ui: &mut Ui<'_>, label: &str, hint: &str) {
     ui.row().w_fill().items_center().gap(8).children(|ui| {
-        ui.text(label).text_size(12).text_color(SUBTEXT);
+        ui.text(label).text_size(12).text_color(c().subtext);
         ui.spacer();
         if !hint.is_empty() {
             ui.text(hint)
                 .text_size(11)
-                .text_color(SUBTEXT.alpha(0.78))
+                .text_color(c().subtext.alpha(0.78))
                 .line_clamp(1);
         }
     });
@@ -198,6 +190,104 @@ pub(crate) fn studio_flow_image_size(bitmap: &Bitmap, target_h: f32, max_w: f32)
     (width, width / ratio)
 }
 
+/// 占位卡片状态：等待中 / 生成中 / 已完成（已解码位图）/ 失败。
+pub(crate) enum StudioPlaceholderState<'a> {
+    Queued,
+    Running,
+    Ready(&'a Bitmap),
+    Failed,
+}
+
+/// 并发生图期间的图片占位卡片规格：与结果卡片同宽同圆角，按目标比例预留图片区域。
+pub(crate) struct StudioPlaceholderSpec<'a> {
+    pub(crate) tag: String,
+    pub(crate) state: StudioPlaceholderState<'a>,
+    pub(crate) image_w: f32,
+    pub(crate) image_h: f32,
+    pub(crate) card_width: Sizing,
+}
+
+/// 按目标像素尺寸与预览高度推算占位卡片图片宽高（与 [`studio_flow_image_size`] 同一套等比约束）。
+pub(crate) fn studio_flow_placeholder_size(
+    target_w: f32,
+    target_h: f32,
+    target_px_h: f32,
+    max_w: f32,
+) -> (f32, f32) {
+    if target_w <= 0.0 || target_h <= 0.0 {
+        return (target_px_h.max(1.0), target_px_h.max(1.0));
+    }
+    let safe_max_w = max_w.max(1.0);
+    let min_w = 120.0_f32.min(safe_max_w);
+    let ratio = target_w / target_h;
+    let width = (target_px_h.max(1.0) * ratio).clamp(min_w, safe_max_w);
+    (width, width / ratio)
+}
+
+/// 生图占位卡片：未完成时显示「等待中 / 生成中 / 生成失败」与进度图标，完成后直接显示返回的图片。
+pub(crate) fn draw_studio_placeholder_card(ui: &mut Ui<'_>, spec: StudioPlaceholderSpec<'_>) {
+    let border = match &spec.state {
+        StudioPlaceholderState::Running => c().accent.alpha(0.55),
+        _ => c().border,
+    };
+    ui.column()
+        .w(spec.card_width)
+        .gap(10)
+        .p(10)
+        .rounded(12)
+        .bg(c().surface)
+        .border(1, border)
+        .children(|ui| {
+            ui.column()
+                .w_fill()
+                .h(spec.image_h)
+                .rounded(8)
+                .bg(c().image_well)
+                .items_center()
+                .justify_center()
+                .gap(8)
+                .children(|ui| match &spec.state {
+                    StudioPlaceholderState::Ready(bitmap) => {
+                        ui.image(bitmap)
+                            .size(spec.image_w, spec.image_h)
+                            .alt(format!("生成结果变体 {}", spec.tag));
+                    }
+                    StudioPlaceholderState::Running => {
+                        ui.spinner().size(22);
+                        ui.text("生成中")
+                            .font_semibold()
+                            .text_size(14)
+                            .text_color(c().accent);
+                    }
+                    StudioPlaceholderState::Queued => {
+                        ui.icon(IconName::Hourglass)
+                            .size(22)
+                            .text_color(c().subtext);
+                        ui.text("等待中").text_size(14).text_color(c().subtext);
+                    }
+                    StudioPlaceholderState::Failed => {
+                        ui.icon(IconName::Error).size(22).text_color(c().warning);
+                        ui.text("生成失败").text_size(14).text_color(c().warning);
+                    }
+                });
+            ui.row().w_fill().items_center().gap(8).children(|ui| {
+                ui.row()
+                    .size(24, 24)
+                    .rounded(6)
+                    .justify_center()
+                    .items_center()
+                    .bg(c().muted)
+                    .children(|ui| {
+                        ui.text(&spec.tag)
+                            .font_semibold()
+                            .text_size(12)
+                            .text_color(c().text);
+                    });
+                ui.text("变体").text_size(13).text_color(c().subtext);
+            });
+        });
+}
+
 pub(crate) struct StudioCardSpec {
     pub(crate) tag: String,
     pub(crate) selected: bool,
@@ -226,18 +316,18 @@ pub(crate) fn draw_studio_card(
         .gap(10)
         .p(10)
         .rounded(12)
-        .bg(SURFACE);
+        .bg(c().surface);
     let card = if spec.selected {
-        card.border(2, ACCENT)
+        card.border(2, c().accent)
     } else {
-        card.border(1, BORDER)
+        card.border(1, c().border)
     };
     let (_, response) = card.children_with_response(|ui| {
         ui.column()
             .w_fill()
             .h(spec.image_h)
             .rounded(8)
-            .bg(Color::hex(0x0E0F12))
+            .bg(c().image_well)
             .items_center()
             .justify_center()
             .children(|ui| {
@@ -251,20 +341,24 @@ pub(crate) fn draw_studio_card(
                 .rounded(6)
                 .justify_center()
                 .items_center()
-                .bg(if spec.selected { ACCENT } else { MUTED })
+                .bg(if spec.selected { c().accent } else { c().muted })
                 .children(|ui| {
                     ui.text(&spec.tag)
                         .font_semibold()
                         .text_size(12)
                         .text_color(if spec.selected {
-                            Color::hex(0x201C3B)
+                            c().accent_foreground
                         } else {
-                            TEXT
+                            c().text
                         });
                 });
             ui.text(if spec.selected { "已选" } else { "变体" })
                 .text_size(13)
-                .text_color(if spec.selected { ACCENT } else { SUBTEXT });
+                .text_color(if spec.selected {
+                    c().accent
+                } else {
+                    c().subtext
+                });
             ui.spacer();
             if ui.with_theme(spec.btn_theme, |ui| {
                 ui.button("预览大图")

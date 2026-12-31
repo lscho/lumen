@@ -26,21 +26,30 @@ impl Workbench {
                     self.open_layer_split_with_source_keep_page(path);
                 }
             }
+            LayerUiAction::UseStudioResult => {
+                if let Some(path) = self.current_studio_result_path() {
+                    self.open_layer_split_with_source_keep_page(path);
+                }
+            }
             LayerUiAction::StartScene => self.start_layer_split_scene(ui.waker()),
             LayerUiAction::StartSubdivide(id) => self.start_layer_split_subdivide(&id, ui.waker()),
             LayerUiAction::ToggleVisible(id) => {
+                self.layer_split.layer_drag = None;
                 if let Some(layer) = self.layer_split.layers.iter_mut().find(|l| l.id == id) {
                     layer.visible = !layer.visible;
                 }
                 self.refresh_layer_split_preview();
+                self.mark_layer_split_task_dirty();
             }
             LayerUiAction::PreviewSingle(id) => {
                 self.layer_split.selected_layer_id = Some(id);
                 self.layer_split.preview_mode = LayerPreviewMode::Single;
+                self.layer_split.result_view.reset();
                 self.refresh_layer_split_preview();
             }
             LayerUiAction::SetPreviewMode(mode) => {
                 self.layer_split.preview_mode = mode;
+                self.layer_split.result_view.reset();
                 self.refresh_layer_split_preview();
             }
             LayerUiAction::UndoSubdivide => self.undo_layer_subdivide(),
@@ -64,6 +73,11 @@ impl Workbench {
                 }
             }
             LayerUiAction::PlaceOnCanvas => self.start_place_layer_split_on_canvas(ui.waker()),
+            LayerUiAction::OpenHistoryTask(id) => {
+                if let Err(error) = self.open_layer_split_task(&id) {
+                    self.layer_split.error = Some(format!("打开历史任务失败：{error}"));
+                }
+            }
         }
     }
 

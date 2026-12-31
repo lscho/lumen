@@ -11,6 +11,7 @@ use crate::app::Page;
 use crate::app::config::Channel;
 use crate::app::state::ToastLevel;
 use crate::app::state::Workbench;
+use crate::layer_split::LayerDragSession;
 use crate::layer_split::LayerPreviewMode;
 use crate::layer_split::LayerSplitExportOutcome;
 use crate::layer_split::LayerSplitJob;
@@ -94,6 +95,8 @@ impl Workbench {
             .collect()
     }
 
+    /// 保证拆层所选模型属于当前接口的模型列表、分辨率落在当前接口支持粒度内；
+    /// 切换接口或用户在设置中修改接口配置后自动回退到有效值。
     pub(crate) fn ensure_layer_split_defaults(&mut self) {
         let valid_channel = self
             .store
@@ -103,14 +106,29 @@ impl Workbench {
             .any(|channel| channel.id == self.layer_split.channel_id);
         if !valid_channel && let Some(channel) = self.default_layer_split_channel() {
             self.layer_split.channel_id = channel.id.clone();
-            if self.layer_split.model.trim().is_empty() {
-                self.layer_split.model = preferred_banana_model(&channel);
-            }
         }
-        if self.layer_split.model.trim().is_empty()
-            && let Some(channel) = self.layer_split_target_channel()
-        {
+        let Some(channel) = self.layer_split_target_channel() else {
+            return;
+        };
+        let models = channel.available_models();
+        let current_model = self.layer_split.model.trim().to_string();
+        if !current_model.is_empty() && models.iter().any(|model| model == &current_model) {
+            self.layer_split.model = current_model;
+        } else {
             self.layer_split.model = preferred_banana_model(&channel);
+        }
+
+        let supported = channel.supported_granularities();
+        if !supported
+            .iter()
+            .any(|size| size == &self.layer_split.image_size)
+        {
+            self.layer_split.image_size = supported
+                .iter()
+                .find(|size| size.as_str() == "2K")
+                .or_else(|| supported.first())
+                .cloned()
+                .unwrap_or_else(|| "1K".into());
         }
     }
 
@@ -161,6 +179,12 @@ impl Workbench {
         self.layer_split.selected_layer_id = None;
         self.layer_split.preview_mode = LayerPreviewMode::Original;
         self.layer_split.preview_bitmap = Some(bitmap);
+        self.layer_split.source_view.reset();
+        self.layer_split.result_view.reset();
+        self.layer_split.splitter_dragging = false;
+        self.layer_split.layer_drag = None;
+        self.layer_split.current_task = None;
+        self.layer_split.task_save_pending = false;
         self.layer_split.session_id = self.layer_split.session_id.wrapping_add(1);
         self.layer_split.error = None;
         self.layer_split.sub_hint.clear();
@@ -184,7 +208,9 @@ impl Workbench {
         };
         let model = self.layer_split.model.trim().to_string();
         if model.is_empty() {
-            return Err("请填写拆层模型 ID（推荐 gemini-nano-banana-3）".into());
+            return Err(
+                "当前接口模型列表为空，请到「设置 › 接口」的编辑弹窗中为该接口添加模型".into(),
+            );
         }
         Ok((channel, api_key, model))
     }
@@ -222,6 +248,7 @@ impl Workbench {
         if self.layer_split.busy {
             return;
         }
+        self.layer_split.layer_drag = None;
         if self.layer_split.source_bytes.is_empty() {
             self.layer_split.error = Some("请先选择一张普通图片作为拆层原图".into());
             return;
@@ -275,6 +302,7 @@ impl Workbench {
         if self.layer_split.busy {
             return;
         }
+        self.layer_split.layer_drag = None;
         let Some(parent_info) = self
             .layer_split
             .layers
@@ -372,6 +400,164 @@ impl Workbench {
         }
     }
 
+    /// 右侧分层结果预览：命中指针位置最上层的可见图层（单层预览只命中当前选中层）。
+    /// `pixel` 为主画布像素坐标（浮点，越界或透明像素返回 None）。
+    pub(crate) fn layer_split_hit_layer_id(&self, pixel: (f32, f32)) -> Option<String> {
+        let (master_w, master_h) = self
+            .layer_split
+            .layers
+            .first()
+            .map(|layer| (layer.width, layer.height))?;
+        if pixel.0 < 0.0 || pixel.1 < 0.0 {
+            return None;
+        }
+        let x = pixel.0.floor() as u32;
+        let y = pixel.1.floor() as u32;
+        if x >= master_w || y >= master_h {
+            return None;
+        }
+        let alpha_at = |layer: &layers::SplitLayer| -> bool {
+            if layer.width != master_w || layer.height != master_h {
+                return false;
+            }
+            let index = ((y as usize * master_w as usize) + x as usize) * 4 + 3;
+            layer.rgba.get(index).copied().unwrap_or(0) > 8
+        };
+        if self.layer_split.preview_mode == LayerPreviewMode::Single {
+            return self
+                .layer_split
+                .selected_layer()
+                .filter(|layer| alpha_at(layer))
+                .map(|layer| layer.id.clone());
+        }
+        self.layer_split
+            .layers
+            .iter()
+            .rev()
+            .find(|layer| layer.visible && alpha_at(layer))
+            .map(|layer| layer.id.clone())
+    }
+
+    /// 在右侧预览中按下：命中可见图层时开始拖动该图层并选中它；未命中返回 false（交给视图平移）。
+    /// `pointer` 为窗口指针坐标，`pixel` 为按下位置对应的主画布像素坐标。
+    pub(crate) fn begin_layer_split_drag(
+        &mut self,
+        pointer: (f32, f32),
+        pixel: (f32, f32),
+    ) -> bool {
+        if self.layer_split.busy || self.layer_split.layer_drag.is_some() {
+            return false;
+        }
+        let Some(layer_id) = self.layer_split_hit_layer_id(pixel) else {
+            return false;
+        };
+        let Some(index) = self
+            .layer_split
+            .layers
+            .iter()
+            .position(|layer| layer.id == layer_id)
+        else {
+            return false;
+        };
+        let (master_w, master_h) = {
+            let master = &self.layer_split.layers[0];
+            (master.width, master.height)
+        };
+        let single_mode = self.layer_split.preview_mode == LayerPreviewMode::Single;
+        let (layer_name, layer_bitmap, base_bitmap) = {
+            let layer = &self.layer_split.layers[index];
+            let Some(layer_bitmap) =
+                Bitmap::from_rgba(layer.width, layer.height, layer.rgba.clone())
+            else {
+                return false;
+            };
+            let base_bitmap = if single_mode {
+                None
+            } else {
+                let rgba = psd::composite_rgba(
+                    master_w,
+                    master_h,
+                    self.layer_split
+                        .layers
+                        .iter()
+                        .filter(|other| other.visible && other.id != layer_id)
+                        .map(|other| other.rgba.as_slice()),
+                );
+                Bitmap::from_rgba(master_w, master_h, rgba)
+            };
+            (layer.name.clone(), layer_bitmap, base_bitmap)
+        };
+        self.layer_split.selected_layer_id = Some(layer_id.clone());
+        self.layer_split.layer_drag = Some(LayerDragSession {
+            layer_id,
+            layer_name,
+            start_pointer: pointer,
+            offset: (0, 0),
+            base_bitmap,
+            layer_bitmap,
+        });
+        true
+    }
+
+    /// 拖动中：按指针位移与当前显示缩放（每画布像素对应的屏幕像素）更新图层整数偏移。
+    pub(crate) fn update_layer_split_drag(
+        &mut self,
+        pointer: (f32, f32),
+        scale_x: f32,
+        scale_y: f32,
+    ) {
+        let Some(drag) = self.layer_split.layer_drag.as_mut() else {
+            return;
+        };
+        let scale_x = if scale_x.is_finite() && scale_x > 0.0 {
+            scale_x
+        } else {
+            1.0
+        };
+        let scale_y = if scale_y.is_finite() && scale_y > 0.0 {
+            scale_y
+        } else {
+            1.0
+        };
+        drag.offset = (
+            ((pointer.0 - drag.start_pointer.0) / scale_x).round() as i32,
+            ((pointer.1 - drag.start_pointer.1) / scale_y).round() as i32,
+        );
+    }
+
+    /// 松开：把偏移烘焙进图层像素（裁掉越界部分、移出位置填透明），刷新缩略图与合成预览。
+    pub(crate) fn finish_layer_split_drag(&mut self) {
+        let Some(drag) = self.layer_split.layer_drag.take() else {
+            return;
+        };
+        let (dx, dy) = drag.offset;
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let Some(index) = self
+            .layer_split
+            .layers
+            .iter()
+            .position(|layer| layer.id == drag.layer_id)
+        else {
+            return;
+        };
+        {
+            let layer = &mut self.layer_split.layers[index];
+            layer.rgba = layers::shift_layer_rgba(&layer.rgba, layer.width, layer.height, dx, dy);
+            // 旧缓存 PNG 已与新位置不符：清掉后导出/置入画布会从最新像素重新编码。
+            layer.png_path = None;
+        }
+        self.layer_split.thumbs.remove(&drag.layer_id);
+        self.sync_layer_thumbs();
+        self.refresh_layer_split_preview();
+        self.layer_split.status = format!(
+            "已移动图层「{}」（{:+} px, {:+} px），导出 PSD / PNG 与放入画布将使用调整后的位置",
+            drag.layer_name, dx, dy
+        );
+        self.mark_layer_split_task_dirty();
+    }
+
     pub(crate) fn refresh_layer_split_preview(&mut self) {
         self.layer_split.preview_bitmap = match self.layer_split.preview_mode {
             LayerPreviewMode::Original => self.layer_split.source_bitmap.clone(),
@@ -407,6 +593,7 @@ impl Workbench {
         if self.layer_split.busy {
             return;
         }
+        self.layer_split.layer_drag = None;
         if let Some(restored_id) =
             layers::undo_last_subdivide(&mut self.layer_split.layers, &mut self.layer_split.backups)
         {
@@ -415,10 +602,11 @@ impl Workbench {
             self.sync_layer_thumbs();
             self.refresh_layer_split_preview();
             self.layer_split.status = "已撤销最近一次细拆，原父图层已回到图层栈原位".into();
+            self.mark_layer_split_task_dirty();
         }
     }
 
-    pub(crate) fn poll_layer_split(&mut self) -> bool {
+    pub(crate) fn poll_layer_split(&mut self, waker: cpui::Waker) -> bool {
         let job_outcome = self.layer_split.rx.as_ref().map(Receiver::try_recv);
         match job_outcome {
             Some(Ok(outcome)) => {
@@ -527,7 +715,8 @@ impl Workbench {
             Some(Err(TryRecvError::Empty)) | None => {}
         }
 
-        self.layer_split.busy || self.layer_split.export_busy
+        let task_save_busy = self.poll_layer_split_task_save(waker);
+        self.layer_split.busy || self.layer_split.export_busy || task_save_busy
     }
 
     /// 纯状态迁移：返回 (toast 文案, 是否为警告)，方便在后台轮询与测试中复用。
@@ -535,6 +724,7 @@ impl Workbench {
         &mut self,
         outcome: LayerSplitOutcome,
     ) -> (String, bool) {
+        self.layer_split.layer_drag = None;
         let is_sub = outcome.job.is_subdivide();
         let fail_prefix = if is_sub {
             "细拆失败"
@@ -543,7 +733,7 @@ impl Workbench {
         };
         match outcome.result {
             Err(error) => {
-                let message = format!("{fail_prefix}：{error}");
+                let message = layer_split_error_with_hint(format!("{fail_prefix}：{error}"));
                 self.layer_split.error = Some(message.clone());
                 (message, true)
             }
@@ -561,11 +751,15 @@ impl Workbench {
                         .or_else(|| self.layer_split.layers.first())
                         .map(|layer| layer.id.clone());
                     self.layer_split.preview_mode = LayerPreviewMode::Composite;
+                    self.layer_split.result_view.reset();
                     self.layer_split.status = format!(
                         "拆解完成：{count} 个图层（背景已自动补全遮挡）。可导出 PSD，或对某个前景层点「细拆」继续拆分。"
                     );
                     self.sync_layer_thumbs();
                     self.refresh_layer_split_preview();
+                    // 新一次拆层结果作为独立任务保存（旧任务保留在历史列表）。
+                    self.layer_split.current_task = None;
+                    self.mark_layer_split_task_dirty();
                     return (format!("智能分层完成：拆出 {count} 个图层"), false);
                 }
 
@@ -595,18 +789,22 @@ impl Workbench {
                     );
                     self.layer_split.selected_layer_id = first_child_id;
                     self.layer_split.preview_mode = LayerPreviewMode::Composite;
+                    self.layer_split.result_view.reset();
                     self.sync_layer_thumbs();
                     self.refresh_layer_split_preview();
+                    self.mark_layer_split_task_dirty();
                     return (format!("细拆完成：原位合入 {count} 个子图层"), false);
                 }
 
                 self.layer_split.layers.extend(new_layers);
                 self.layer_split.selected_layer_id = first_child_id;
                 self.layer_split.preview_mode = LayerPreviewMode::Composite;
+                self.layer_split.result_view.reset();
                 self.sync_layer_thumbs();
                 self.refresh_layer_split_preview();
                 self.layer_split.status =
                     format!("细拆完成（{count} 层），但原父层不在栈中，子层已追加到末尾");
+                self.mark_layer_split_task_dirty();
                 (self.layer_split.status.clone(), true)
             }
         }
@@ -623,4 +821,26 @@ impl Workbench {
             self.layer_split.error = Some(error);
         }
     }
+}
+
+/// 给 sub2api / Gemini 常见网关错误附上可操作的排查指引，拼在原始错误后面一并展示。
+fn layer_split_error_with_hint(raw: String) -> String {
+    let hint = if raw.contains("API key group platform is not gemini") {
+        "（当前 Key 所属分组不是 Gemini 平台（多为 Antigravity 分组）：请把接口地址改为带 /antigravity 前缀的地址，例如 https://域名/antigravity）"
+    } else if raw.contains("Images API is not supported for this platform") {
+        "（当前分组平台不支持 /v1/images/* 接口：请改用 Gemini 原生协议，Antigravity 分组地址需带 /antigravity 前缀）"
+    } else if raw.contains("is not available for this group") {
+        "（模型被分组白名单拦截：请到 sub2api 后台为该分组放行此模型，或改选已放行的模型）"
+    } else if raw.contains("Image generation is not enabled for this group") {
+        "（分组未开启生图权限：请到 sub2api 后台为该分组开启「允许生图」）"
+    } else if raw.contains("No available Gemini accounts") {
+        "（分组内无可调度的 Gemini 账号：请检查 sub2api 分组是否绑定了正常账号、模型映射或渠道限制是否挡住了该模型）"
+    } else if raw.contains("Invalid API key") || raw.contains("API key is required") {
+        "（密钥未通过鉴权：请检查该接口保存的 API Key 是否正确且未停用）"
+    } else if raw.contains("NOT_FOUND") || raw.contains("404") {
+        "（端点或模型未找到：请确认分组平台对应的前缀——Gemini 分组用根域名/v1beta，Antigravity 分组用 /antigravity/v1beta）"
+    } else {
+        ""
+    };
+    format!("{raw}{hint}")
 }

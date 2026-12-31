@@ -76,6 +76,7 @@ fn fresh_start_has_no_preset_studio_canvas_or_history_data() {
         enabled: true,
         protocol: "openai_compatible".into(),
         granularities: vec!["1K".into()],
+        max_concurrency: 3,
     };
     app2.store.state.channels = vec![channel.clone()];
     app2.channel = channel.name.clone();

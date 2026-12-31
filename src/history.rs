@@ -1,21 +1,10 @@
-use cpui::Color;
 use cpui::IconName;
 use cpui::Ui;
 
 use crate::app::Page;
 use crate::app::state::Workbench;
 use crate::app::window_spec::preview_window_id;
-use crate::theme::ACCENT;
-use crate::theme::ACCENT_DARK;
-use crate::theme::BG;
-use crate::theme::BORDER;
-use crate::theme::GREEN;
-use crate::theme::PANEL;
-use crate::theme::SETTINGS_DIVIDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::theme::page_button_theme;
 use crate::theme::page_input_theme;
 use crate::util::fit_image_size;
@@ -52,14 +41,14 @@ impl Workbench {
         btn_theme.radius = 6.0;
         let mut control_theme = page_input_theme(ui.theme());
         control_theme.control_height = 38.0;
-        control_theme.surface = SURFACE;
-        control_theme.border = BORDER;
+        control_theme.surface = c().surface;
+        control_theme.border = c().border;
         let mut filter_active = btn_theme;
-        filter_active.secondary = ACCENT_DARK;
-        filter_active.secondary_foreground = ACCENT;
+        filter_active.secondary = c().accent_dark;
+        filter_active.secondary_foreground = c().accent;
         let mut filter_idle = btn_theme;
-        filter_idle.foreground = SUBTEXT;
-        filter_idle.muted = PANEL;
+        filter_idle.foreground = c().subtext;
+        filter_idle.muted = c().panel;
 
         let mut selected_filter = self.history_filter.clone();
         let mut reuse_index: Option<usize> = None;
@@ -70,7 +59,7 @@ impl Workbench {
         let mut clear_query_and_filter = false;
         let is_unfiltered = self.history_query.trim().is_empty() && self.history_filter == "全部";
 
-        ui.column().w_fill().h_fill().gap(0).bg(BG).children(|ui| {
+        ui.column().w_fill().h_fill().gap(0).bg(c().bg).children(|ui| {
                 ui.row()
                     .w_fill()
                     .h(88)
@@ -82,7 +71,7 @@ impl Workbench {
                                 .font_semibold()
                                 .text_size(24)
                                 .line_height(30)
-                                .text_color(TEXT);
+                                .text_color(c().text);
                             ui.text(format!(
                                 "共 {} 个批次 · 当前显示 {} 个 · 本地离线保存",
                                 counts[0],
@@ -90,7 +79,7 @@ impl Workbench {
                             ))
                             .text_size(13)
                             .line_height(18)
-                            .text_color(SUBTEXT)
+                            .text_color(c().subtext)
                             .line_clamp(1)
                             .w_fill();
                         });
@@ -101,7 +90,7 @@ impl Workbench {
                                 .w(320);
                         });
                     });
-                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.column().w_fill().h(1).bg(c().divider);
 
                 ui.row()
                     .w_fill()
@@ -114,8 +103,8 @@ impl Workbench {
                             .p(3)
                             .gap(2)
                             .rounded(9)
-                            .bg(SURFACE)
-                            .border(1, BORDER)
+                            .bg(c().surface)
+                            .border(1, c().border)
                             .items_center()
                             .children(|ui| {
                                 for (idx, label) in
@@ -144,7 +133,7 @@ impl Workbench {
                         ui.spacer();
                         ui.text("点击封面查看原图 · 数据保存在本地")
                             .text_size(12)
-                            .text_color(SUBTEXT.alpha(0.85));
+                            .text_color(c().subtext.alpha(0.85));
                     });
 
                 ui.column().w_fill().h_fill().px(28).pb(24).children(|ui| {
@@ -154,7 +143,7 @@ impl Workbench {
                             .h_fill()
                             .gap(10)
                             .rounded(12)
-                            .bg(SURFACE)
+                            .bg(c().surface)
                             .items_center()
                             .justify_center()
                             .children(|ui| {
@@ -164,7 +153,7 @@ impl Workbench {
                                     IconName::Search
                                 })
                                 .size(32)
-                                .text_color(SUBTEXT);
+                                .text_color(c().subtext);
                                 ui.text(if is_unfiltered {
                                     "还没有本地生成记录"
                                 } else {
@@ -172,14 +161,14 @@ impl Workbench {
                                 })
                                 .font_semibold()
                                 .text_size(16)
-                                .text_color(TEXT);
+                                .text_color(c().text);
                                 ui.text(if is_unfiltered {
                                     "在工作台生成图片后，批次结果会自动保存到这里"
                                 } else {
                                     "可以清空搜索词或切换其他筛选条件试试"
                                 })
                                 .text_size(13)
-                                .text_color(SUBTEXT);
+                                .text_color(c().subtext);
                                 ui.row().pt(10).items_center().gap(10).children(|ui| {
                                     if !is_unfiltered
                                         && ui.with_theme(btn_theme, |ui| {
@@ -220,18 +209,18 @@ impl Workbench {
                                 for (index, record) in records.iter().enumerate() {
                                     let image = previews[index].as_ref();
                                     let (status_label, status_color) = match record.status.as_str() {
-                                        "succeeded" => ("已完成", GREEN),
-                                        "pending" | "processing" => ("进行中", ACCENT),
-                                        _ => ("已记录", SUBTEXT),
+                                        "succeeded" => ("已完成", c().green),
+                                        "pending" | "processing" => ("进行中", c().accent),
+                                        _ => ("已记录", c().subtext),
                                     };
                                     ui.column()
                                         .w_fill()
                                         .h(card_h)
                                         .gap(0)
                                         .rounded(12)
-                                        .bg(SURFACE)
-                                        .border(1, BORDER)
-                                        .hover(|s| s.border(1, ACCENT.alpha(0.4)))
+                                        .bg(c().surface)
+                                        .border(1, c().border)
+                                        .hover(|s| s.border(1, c().accent.alpha(0.4)))
                                         .overflow_hidden()
                                         .children(|ui| {
                                             let (_, cover_resp) = ui
@@ -241,7 +230,7 @@ impl Workbench {
                                                 .mx(10)
                                                 .mt(10)
                                                 .rounded(8)
-                                                .bg(Color::hex(0x0E0F12))
+                                                .bg(c().image_well)
                                                 .items_center()
                                                 .justify_center()
                                                 .overflow_hidden()
@@ -253,7 +242,7 @@ impl Workbench {
                                                     } else {
                                                         ui.icon(IconName::Image)
                                                             .size(32)
-                                                            .text_color(SUBTEXT);
+                                                            .text_color(c().subtext);
                                                     }
                                                 });
                                             if image.is_some() {
@@ -282,7 +271,7 @@ impl Workbench {
                                                                 .font_semibold()
                                                                 .text_size(14)
                                                                 .line_height(20)
-                                                                .text_color(TEXT)
+                                                                .text_color(c().text)
                                                                 .line_clamp(2)
                                                                 .w_fill();
                                                         });
@@ -304,14 +293,14 @@ impl Workbench {
                                                                     ))
                                                                     .text_size(12)
                                                                     .line_height(18)
-                                                                    .text_color(SUBTEXT)
+                                                                    .text_color(c().subtext)
                                                                     .line_clamp(1)
                                                                     .w_fill();
                                                                 });
                                                             ui.text(format!("{} 张", record.quantity))
                                                                 .text_size(12)
                                                                 .line_height(18)
-                                                                .text_color(SUBTEXT);
+                                                                .text_color(c().subtext);
                                                         });
                                                     ui.spacer();
                                                     ui.column()
@@ -322,7 +311,7 @@ impl Workbench {
                                                             ui.row()
                                                                 .w_fill()
                                                                 .h(1)
-                                                                .bg(BORDER.alpha(0.6));
+                                                                .bg(c().border.alpha(0.6));
                                                             ui.row()
                                                                 .w_fill()
                                                                 .h(30)
@@ -352,7 +341,7 @@ impl Workbench {
                                                                             ))
                                                                             .text_size(12)
                                                                             .line_height(16)
-                                                                            .text_color(SUBTEXT);
+                                                                            .text_color(c().subtext);
                                                                         });
                                                                     ui.spacer();
                                                                     ui.row()
@@ -363,9 +352,9 @@ impl Workbench {
                                                                                 btn_theme;
                                                                             fav_theme.foreground =
                                                                                 if record.favorite {
-                                                                                    WARNING_COLOR
+                                                                                    c().warning
                                                                                 } else {
-                                                                                    SUBTEXT
+                                                                                    c().subtext
                                                                                 };
                                                                             if ui.with_theme(
                                                                                 fav_theme,

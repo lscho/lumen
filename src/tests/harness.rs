@@ -41,8 +41,13 @@ impl CanvasTest {
         let target = cpui::Offscreen::new(w, h, 1.0).ok()?;
         let dir = std::env::temp_dir().join(format!("lumen-canvas-test-{}", Uuid::new_v4()));
         let mut app = Workbench::new(dir);
+        // 智能分层任务保存目录指向临时目录，避免测试写入用户真实下载目录。
+        let layer_split_dir = app.store.root.join("layer-split-tasks");
+        app.store.state.layer_split_dir = layer_split_dir.to_string_lossy().into_owned();
+        app.layer_split_dir_input = layer_split_dir.to_string_lossy().into_owned();
         app.page = Page::Canvas;
         let mut ctx = cpui::Context::new(Workbench::theme());
+        ctx.set_themes(Workbench::light_theme(), Workbench::theme());
         ctx.set_locale(cpui::Locale::zh_cn());
         ctx.set_windows(cpui::Window::MAIN, &[cpui::Window::MAIN]);
         let mut test = Self {
@@ -96,6 +101,7 @@ impl CanvasTest {
                 self.slots.push(slot);
             } else {
                 let mut ctx = cpui::Context::new(Workbench::theme());
+                ctx.set_themes(Workbench::light_theme(), Workbench::theme());
                 ctx.set_locale(cpui::Locale::zh_cn());
                 let target = cpui::Offscreen::new(options.size.0, options.size.1, 1.0)
                     .expect("offscreen target for test window");

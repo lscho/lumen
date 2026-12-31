@@ -19,6 +19,9 @@ pub(crate) struct Channel {
     pub(crate) protocol: String,
     #[serde(default = "default_channel_granularities")]
     pub(crate) granularities: Vec<String>,
+    /// 该接口允许同时进行的生图请求数上限（1–10），实际并发还会受全局「生图并发上限」约束。
+    #[serde(default = "default_channel_max_concurrency")]
+    pub(crate) max_concurrency: usize,
 }
 
 impl Channel {
@@ -62,6 +65,57 @@ impl Channel {
     pub(crate) fn supported_granularities(&self) -> Vec<String> {
         sanitize_granularities(&self.granularities)
     }
+
+    /// 该接口生效的最大并发数（历史配置缺失时回退到默认值）。
+    pub(crate) fn max_concurrency(&self) -> usize {
+        sanitize_concurrency(self.max_concurrency)
+    }
+}
+
+/// 全局生图并发上限与单接口最大并发的取值范围。
+pub(crate) const MIN_CONCURRENCY: usize = 1;
+pub(crate) const MAX_CONCURRENCY: usize = 10;
+
+/// 把任意输入收敛到 1–10 的合法并发区间。
+pub(crate) fn sanitize_concurrency(value: usize) -> usize {
+    value.clamp(MIN_CONCURRENCY, MAX_CONCURRENCY)
+}
+
+/// 旧配置未记录接口并发能力时的默认值：允许同一接口最多并行 3 个生图请求。
+pub(crate) fn default_channel_max_concurrency() -> usize {
+    3
+}
+
+/// 旧配置未记录全局并发上限时的默认值。
+pub(crate) fn default_generation_concurrency() -> usize {
+    3
+}
+
+/// 外观配置默认保持历史版本的深色工作台。
+pub(crate) fn default_appearance() -> String {
+    "dark".into()
+}
+
+/// 外观配置项的三种取值：浅色 / 深色 / 跟随系统。
+pub(crate) const APPEARANCE_OPTIONS: [(&str, &str); 3] =
+    [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")];
+
+/// 把持久化的外观配置映射为 CPUI 的 `Appearance`。
+pub(crate) fn appearance_from_key(key: &str) -> cpui::Appearance {
+    match key {
+        "light" => cpui::Appearance::Light,
+        "system" => cpui::Appearance::System,
+        _ => cpui::Appearance::Dark,
+    }
+}
+
+/// 把配置中的外观归一化为受支持的 key（未知值回退到 `dark`）。
+pub(crate) fn sanitize_appearance_key(key: &str) -> String {
+    match key.trim() {
+        "light" => "light".into(),
+        "system" => "system".into(),
+        _ => "dark".into(),
+    }
 }
 
 pub(crate) fn sanitize_model_list(values: &[String]) -> Vec<String> {
@@ -83,8 +137,7 @@ pub(crate) fn merge_model_lists(existing: &[String], additions: &[String]) -> Ve
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelFetchTarget {
-    NewInterface,
-    Channel(String),
+    InterfaceForm,
 }
 
 pub(crate) type ModelFetchResult = (ModelFetchTarget, Result<Vec<String>, String>);
@@ -183,9 +236,18 @@ pub(crate) struct AppState {
     /// 图生图（含局部重绘）默认保存目录；空字符串表示系统下载目录。
     #[serde(default)]
     pub(crate) image_to_image_dir: String,
+    /// 智能分层任务（原图与图层）保存目录；空字符串表示「系统下载目录/Lumen 智能分层」。
+    #[serde(default)]
+    pub(crate) layer_split_dir: String,
     /// 用户选择「跳过这个版本」的版本号；顶栏不再为该版本显示提醒，手动检查不受影响。
     #[serde(default)]
     pub(crate) skipped_update_version: String,
+    /// 全局生图并发上限（1–10）：同时进行的单张生图请求不超过该值。
+    #[serde(default = "default_generation_concurrency")]
+    pub(crate) generation_concurrency: usize,
+    /// 界面外观：`light`（浅色）/ `dark`（深色）/ `system`（跟随系统）。
+    #[serde(default = "default_appearance")]
+    pub(crate) appearance: String,
 }
 
 pub(crate) fn default_auto_check_update() -> bool {
@@ -248,7 +310,10 @@ impl Default for AppState {
             auto_check_update: default_auto_check_update(),
             text_to_image_dir: String::new(),
             image_to_image_dir: String::new(),
+            layer_split_dir: String::new(),
             skipped_update_version: String::new(),
+            generation_concurrency: default_generation_concurrency(),
+            appearance: default_appearance(),
         }
     }
 }

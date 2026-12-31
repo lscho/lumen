@@ -1,18 +1,25 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::mpsc;
+use std::sync::mpsc::Receiver;
+use std::sync::mpsc::Sender;
 use std::sync::mpsc::TryRecvError;
 use std::thread;
 use uuid::Uuid;
 
+use cpui::Bitmap;
+
 use crate::api;
 use crate::app::config::Channel;
+use crate::app::config::sanitize_concurrency;
 use crate::app::state::Workbench;
 use crate::storage::credentials::CredentialStore;
 use crate::storage::paths::decode_bitmap;
 use crate::storage::paths::load_bitmap_from_path;
 use crate::studio::ratio::dimensions_for_ratio_resolution_custom;
 
+/// 一次生图批次的元信息（发起时确定，与生成结果一起用于落盘、入库与提示）。
+#[cfg(test)]
 pub(crate) struct GenerationOutcome {
     pub(crate) result: Result<Vec<api::ImageResult>, String>,
     pub(crate) prompt: String,
@@ -21,6 +28,79 @@ pub(crate) struct GenerationOutcome {
     pub(crate) quantity: usize,
     /// 发起生成时确定的保存目录（避免生成途中用户切换模式或改设置导致存错目录）。
     pub(crate) save_dir: PathBuf,
+}
+
+/// 单张生图请求在批次中的状态：等待调度 → 生成中 → 完成（已解码位图可即时预览）/ 失败。
+pub(crate) enum GenerationSlotState {
+    Queued,
+    Running,
+    Ready {
+        bitmap: Bitmap,
+        image: api::ImageResult,
+    },
+    Failed(String),
+}
+
+impl GenerationSlotState {
+    pub(crate) fn is_settled(&self) -> bool {
+        matches!(self, Self::Ready { .. } | Self::Failed(_))
+    }
+}
+
+pub(crate) struct GenerationSlot {
+    pub(crate) state: GenerationSlotState,
+}
+
+/// 并发生图批次：把「生成 N 张」拆成 N 个单张请求，同时最多运行
+/// `min(全局并发上限, 接口最大并发, N)` 个，其余保持等待中，由 [`Workbench::poll_generation`] 推进调度。
+pub(crate) struct GenerationBatch {
+    pub(crate) prompt: String,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) quantity: usize,
+    pub(crate) save_dir: PathBuf,
+    /// 请求尺寸（像素宽高），用于占位卡片按目标比例预留空间。
+    pub(crate) preview_size: (f32, f32),
+    pub(crate) slots: Vec<GenerationSlot>,
+    /// 本批次实际并发上限。
+    pub(crate) limit: usize,
+    /// 请求模板：每启动一张任务时克隆一份并把 `quantity` 固定为 1。
+    request: api::ImageRequest,
+    next_to_launch: usize,
+    running: usize,
+    tx: Sender<(usize, Result<Vec<api::ImageResult>, String>)>,
+    rx: Receiver<(usize, Result<Vec<api::ImageResult>, String>)>,
+}
+
+impl GenerationBatch {
+    /// 在并发上限内启动尽可能多的等待任务。
+    fn launch_ready(&mut self) {
+        while self.running < self.limit && self.next_to_launch < self.slots.len() {
+            let index = self.next_to_launch;
+            self.next_to_launch += 1;
+            self.running += 1;
+            self.slots[index].state = GenerationSlotState::Running;
+            let mut request = self.request.clone();
+            // 每张图片独立请求：避免依赖服务端批量返回，同时可分别显示进度与并发执行。
+            request.quantity = 1;
+            let tx = self.tx.clone();
+            thread::spawn(move || {
+                let result = api::generate(request);
+                let _ = tx.send((index, result));
+            });
+        }
+    }
+}
+
+/// 从请求尺寸字符串（如 `1024x1024`）解析像素宽高；无法解析时回退正方形。
+fn preview_size_from_request(size: &str) -> (f32, f32) {
+    let mut parts = size.split(['x', 'X', '*']);
+    let width = parts.next().and_then(|v| v.trim().parse::<f32>().ok());
+    let height = parts.next().and_then(|v| v.trim().parse::<f32>().ok());
+    match (width, height) {
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => (w, h),
+        _ => (1024.0, 1024.0),
+    }
 }
 
 impl Workbench {
@@ -41,6 +121,15 @@ impl Workbench {
         }
     }
 
+    /// 当前工作台选中的生成结果路径（文生图与图生图共用同一批结果）。
+    pub(crate) fn current_studio_result_path(&self) -> Option<PathBuf> {
+        let count = self.studio_paths.len().min(self.studio_bitmaps.len());
+        if count == 0 {
+            return None;
+        }
+        self.studio_paths.get(self.selected.min(count - 1)).cloned()
+    }
+
     pub(crate) fn start_generation(&mut self) {
         self.start_generation_with_reference(None);
     }
@@ -56,6 +145,10 @@ impl Workbench {
         channel_override: Option<Channel>,
         model_override: Option<String>,
     ) {
+        // 同一时间只保留一个生图批次：忙碌期间重复触发直接忽略，避免覆盖在途任务。
+        if self.generation_busy {
+            return;
+        }
         let Some(channel) = channel_override.or_else(|| self.selected_channel_config()) else {
             self.generation_status = Some("请先在设置 › 接口中添加并选择接口".into());
             self.generated_notice = Some("尚未配置生图接口".into());
@@ -124,7 +217,7 @@ impl Workbench {
             prompt: prompt.clone(),
             quantity,
             task: api::ImageTask::Generate,
-            size: request_size,
+            size: request_size.clone(),
             aspect_ratio: request_aspect_ratio,
             image_size: request_resolution,
             quality: is_gpt_image.then(|| self.quality.clone()),
@@ -167,41 +260,122 @@ impl Workbench {
         } else {
             self.text_to_image_storage_dir()
         };
+        let total = quantity.max(1);
+        let limit = sanitize_concurrency(self.generation_concurrency)
+            .min(channel.max_concurrency())
+            .min(total)
+            .max(1);
         let (tx, rx) = mpsc::channel();
-        self.generation_rx = Some(rx);
+        let slots = (0..total)
+            .map(|_| GenerationSlot {
+                state: GenerationSlotState::Queued,
+            })
+            .collect();
+        let preview_size = preview_size_from_request(&request.size);
+        let mut batch = GenerationBatch {
+            prompt,
+            provider: provider.clone(),
+            model,
+            quantity: total,
+            save_dir,
+            preview_size,
+            slots,
+            limit,
+            request,
+            next_to_launch: 0,
+            running: 0,
+            tx,
+            rx,
+        };
+        batch.launch_ready();
+        self.generation_batch = Some(batch);
         self.generation_busy = true;
         self.generation_status = Some(format!("正在通过 {provider} 生成…"));
         self.generated_notice = None;
-        thread::spawn(move || {
-            let result = api::generate(request);
-            let _ = tx.send(GenerationOutcome {
-                result,
-                prompt,
-                provider,
-                model,
-                quantity,
-                save_dir,
-            });
-        });
     }
 
     pub(crate) fn poll_generation(&mut self) {
-        let Some(receiver) = self.generation_rx.as_ref() else {
+        let Some(batch) = self.generation_batch.as_mut() else {
             return;
         };
-        match receiver.try_recv() {
-            Ok(outcome) => {
-                self.generation_rx = None;
-                self.generation_busy = false;
-                self.apply_generation(outcome);
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                self.generation_rx = None;
-                self.generation_busy = false;
-                self.generation_status = Some("生成任务意外中断".into());
+        let mut completed: Vec<(usize, Result<Vec<api::ImageResult>, String>)> = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match batch.rx.try_recv() {
+                Ok(item) => completed.push(item),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
             }
         }
+        for (index, result) in completed {
+            let Some(slot) = batch.slots.get_mut(index) else {
+                continue;
+            };
+            batch.running = batch.running.saturating_sub(1);
+            slot.state = match result {
+                Ok(images) => match images.into_iter().next() {
+                    Some(image) => match decode_bitmap(&image.bytes, &image.mime_type) {
+                        Some(bitmap) => {
+                            let (width, height) = bitmap.size();
+                            if crate::layers::is_placeholder_dimensions(width, height) {
+                                GenerationSlotState::Failed(format!(
+                                    "接口返回了无效占位图（{width}×{height} 像素），通常是上游安全拦截或生成服务异常，请重试"
+                                ))
+                            } else {
+                                GenerationSlotState::Ready { bitmap, image }
+                            }
+                        }
+                        None => GenerationSlotState::Failed("无法解码返回的图片".into()),
+                    },
+                    None => GenerationSlotState::Failed("通道没有返回图片".into()),
+                },
+                Err(error) => GenerationSlotState::Failed(error),
+            };
+        }
+        if disconnected {
+            // 发送端全部丢失（工作线程异常退出）：把未完成的槽位标记失败并结束本批次。
+            for slot in &mut batch.slots {
+                if !slot.state.is_settled() {
+                    slot.state = GenerationSlotState::Failed("生成任务意外中断".into());
+                }
+            }
+        }
+        batch.launch_ready();
+        let all_settled = batch.slots.iter().all(|slot| slot.state.is_settled());
+        if all_settled || disconnected {
+            self.finalize_generation_batch();
+        }
+    }
+
+    /// 批次全部结束后汇总成功结果落盘、入库；失败项记录原因用于状态提示。
+    fn finalize_generation_batch(&mut self) {
+        let Some(batch) = self.generation_batch.take() else {
+            return;
+        };
+        self.generation_busy = false;
+        let mut results = Vec::new();
+        let mut errors = Vec::new();
+        for slot in batch.slots {
+            match slot.state {
+                GenerationSlotState::Ready { image, .. } => results.push(image),
+                GenerationSlotState::Failed(error) => errors.push(error),
+                GenerationSlotState::Queued | GenerationSlotState::Running => {
+                    errors.push("生成任务意外中断".into());
+                }
+            }
+        }
+        self.commit_generation_results(
+            batch.prompt,
+            batch.provider,
+            batch.model,
+            batch.quantity,
+            batch.save_dir,
+            results,
+            errors,
+        );
     }
 
     pub(crate) fn start_connection_test(&mut self, channel: Channel) {
@@ -243,21 +417,62 @@ impl Workbench {
         }
     }
 
+    /// 兼容单结果路径：把一次完整的生成结果按原有语义落入资料库（测试与旧调用方使用）。
+    #[cfg(test)]
     pub(crate) fn apply_generation(&mut self, outcome: GenerationOutcome) {
-        let results = match outcome.result {
-            Ok(results) => results,
+        match outcome.result {
+            Ok(results) => self.commit_generation_results(
+                outcome.prompt,
+                outcome.provider,
+                outcome.model,
+                outcome.quantity,
+                outcome.save_dir,
+                results,
+                Vec::new(),
+            ),
             Err(error) => {
+                self.generation_busy = false;
                 self.generation_status = Some(format!("生成失败：{error}"));
-                return;
             }
-        };
+        }
+    }
+
+    /// 统一落盘与入库：写入生成目录（失败回退资料库目录）、更新工作台结果与画布节点、写入历史。
+    #[allow(clippy::too_many_arguments)]
+    fn commit_generation_results(
+        &mut self,
+        prompt: String,
+        provider: String,
+        model: String,
+        quantity: usize,
+        save_dir: PathBuf,
+        results: Vec<api::ImageResult>,
+        mut errors: Vec<String>,
+    ) {
+        // 上游失败时可能返回 8×6 之类的灰色占位图：直接视为失败，不落盘、不入库。
+        let results: Vec<api::ImageResult> = results
+            .into_iter()
+            .filter_map(
+                |image| match crate::layers::placeholder_image_error(&image.bytes) {
+                    Some(error) => {
+                        errors.push(error);
+                        None
+                    }
+                    None => Some(image),
+                },
+            )
+            .collect();
         if results.is_empty() {
-            self.generation_status = Some("通道没有返回图片".into());
+            let status = match errors.first() {
+                Some(error) => format!("生成失败：{error}"),
+                None => "通道没有返回图片".into(),
+            };
+            self.generation_status = Some(status);
             return;
         }
         let batch_id = Uuid::new_v4().simple().to_string();
         let fallback_dir = self.current_assets_dir();
-        let mut write_dir = outcome.save_dir.clone();
+        let mut write_dir = save_dir;
         if fs::create_dir_all(&write_dir).is_err() {
             write_dir = fallback_dir.clone();
         }
@@ -293,30 +508,40 @@ impl Workbench {
                 paths.push(path);
             }
         }
+        if paths.is_empty() {
+            let status = match errors.first() {
+                Some(error) => format!("生成失败：{error}"),
+                None => "生成结果保存失败，请检查保存目录".into(),
+            };
+            self.generation_status = Some(status);
+            return;
+        }
         self.studio_paths = paths.clone();
         self.studio_bitmaps = decoded;
         self.selected = 0;
         let first_asset_index = self.local_assets.len();
         self.local_assets.extend(paths.iter().cloned());
-        if !paths.is_empty() {
-            for (i, bitmap) in self.studio_bitmaps.iter().enumerate() {
-                self.canvas_bitmaps
-                    .insert(first_asset_index + i, Some(bitmap.clone()));
-            }
-            self.append_canvas_result_nodes(&outcome.model, first_asset_index, paths.len());
+        for (i, bitmap) in self.studio_bitmaps.iter().enumerate() {
+            self.canvas_bitmaps
+                .insert(first_asset_index + i, Some(bitmap.clone()));
         }
-        self.db.record_batch(
-            &outcome.prompt,
-            &outcome.provider,
-            &outcome.model,
-            outcome.quantity,
-            &paths,
-        );
-        self.generation_status = Some(format!(
-            "已通过 {} 生成并保存 {} 张",
-            outcome.provider,
-            paths.len()
-        ));
+        self.append_canvas_result_nodes(&model, first_asset_index, paths.len());
+        self.db
+            .record_batch(&prompt, &provider, &model, quantity, &paths);
+        let saved = paths.len();
+        let status = if let Some(first_error) = errors.first() {
+            if errors.len() > 1 {
+                format!(
+                    "已通过 {provider} 生成并保存 {saved} 张（{} 张失败：{first_error} 等）",
+                    errors.len()
+                )
+            } else {
+                format!("已通过 {provider} 生成并保存 {saved} 张（1 张失败：{first_error}）")
+            }
+        } else {
+            format!("已通过 {provider} 生成并保存 {saved} 张")
+        };
+        self.generation_status = Some(status);
         self.generated_notice = Some("结果已保存到本地资料库".into());
         self.save();
     }

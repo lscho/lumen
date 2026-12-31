@@ -6,11 +6,7 @@ use crate::app::config::GRANULARITY_OPTIONS;
 use crate::app::config::merge_model_lists;
 use crate::app::config::sanitize_granularities;
 use crate::settings::SETTINGS_CONTROL_WIDTH;
-use crate::theme::ACCENT;
-use crate::theme::ACCENT_DARK;
-use crate::theme::BORDER;
-use crate::theme::PANEL;
-use crate::theme::SUBTEXT;
+use crate::theme::c;
 
 /// 设置页「支持粒度」勾选色块行，返回本次点击的粒度值（1K/2K/4K/8K）。
 pub(crate) fn settings_granularity_chips(ui: &mut Ui<'_>, selected: &[String]) -> Option<String> {
@@ -23,11 +19,11 @@ pub(crate) fn settings_granularity_chips(ui: &mut Ui<'_>, selected: &[String]) -
                 chip_theme.radius = 7.0;
                 chip_theme.control_height = 32.0;
                 chip_theme.font_size = 13.0;
-                chip_theme.secondary = ACCENT_DARK;
-                chip_theme.secondary_foreground = ACCENT;
-                chip_theme.surface = PANEL;
-                chip_theme.border_strong = BORDER;
-                chip_theme.foreground = SUBTEXT;
+                chip_theme.secondary = c().accent_dark;
+                chip_theme.secondary_foreground = c().accent;
+                chip_theme.surface = c().panel;
+                chip_theme.border_strong = c().border;
+                chip_theme.foreground = c().subtext;
                 if ui.with_theme(chip_theme, |ui| {
                     ui.button(option)
                         .variant(if active {
@@ -143,7 +139,7 @@ pub(crate) fn settings_model_editor(
                 }
                 ui.text("仅保留 gpt-image")
                     .text_size(11)
-                    .text_color(SUBTEXT)
+                    .text_color(c().subtext)
                     .line_clamp(1);
             });
         }

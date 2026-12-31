@@ -13,15 +13,11 @@ use crate::canvas::CanvasAi;
 use crate::canvas::CanvasPoint;
 use crate::canvas::canvas_toolbar_position;
 use crate::projects::model::ProjectFormMode;
-use crate::theme::ACCENT;
-use crate::theme::BORDER;
-use crate::theme::SUBTEXT;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
+use crate::theme::c;
 use crate::util::short_label;
 
 pub(crate) fn canvas_divider(ui: &mut Ui<'_>) {
-    ui.column().w(1).h(24).mx(6).bg(BORDER);
+    ui.column().w(1).h(24).mx(6).bg(c().border);
 }
 
 pub(crate) fn canvas_bar<'u, 'a>(ui: &'u mut Ui<'a>) -> cpui::Container<'u, 'a> {
@@ -32,8 +28,8 @@ pub(crate) fn canvas_bar<'u, 'a>(ui: &'u mut Ui<'a>) -> cpui::Container<'u, 'a> 
         .gap(0)
         .items_center()
         .rounded(11)
-        .border(1, BORDER)
-        .bg(SURFACE)
+        .border(1, c().border)
+        .bg(c().surface)
         .shadow_md()
 }
 
@@ -73,9 +69,9 @@ pub(crate) fn canvas_dock_button(
                 .response()
         });
         let color = if active {
-            ACCENT
+            c().accent
         } else if response.hovered() {
-            TEXT
+            c().text
         } else {
             theme.foreground
         };
@@ -156,10 +152,10 @@ impl Workbench {
                     .rounded(8)
                     .items_center()
                     .children(|ui| {
-                        ui.icon(IconName::Folder).size(14).text_color(ACCENT);
+                        ui.icon(IconName::Folder).size(14).text_color(c().accent);
                         ui.text(short_label(&project_name, 12))
                             .text_size(13)
-                            .text_color(TEXT)
+                            .text_color(c().text)
                             .line_clamp(1);
                         if ui
                             .button("项目列表")
@@ -174,7 +170,7 @@ impl Workbench {
                         }
                         if self.generation_busy {
                             ui.spinner();
-                            ui.text("生成中…").text_color(ACCENT).text_size(12);
+                            ui.text("生成中…").text_color(c().accent).text_size(12);
                         }
                     });
             });
@@ -196,15 +192,15 @@ impl Workbench {
                 .px(12)
                 .gap(7)
                 .children_with_response(|ui| {
-                    ui.icon(IconName::Layers).size(15).text_color(SUBTEXT);
+                    ui.icon(IconName::Layers).size(15).text_color(c().subtext);
                     ui.text(format!("{count} 个节点"))
                         .text_size(12)
-                        .text_color(SUBTEXT);
+                        .text_color(c().subtext);
                     if selected > 0 {
-                        ui.column().w(1).h(14).mx(3).bg(BORDER);
+                        ui.column().w(1).h(14).mx(3).bg(c().border);
                         ui.text(format!("已选 {selected} 个"))
                             .text_size(12)
-                            .text_color(ACCENT);
+                            .text_color(c().accent);
                     }
                 });
         }
@@ -355,7 +351,7 @@ impl Workbench {
                 ui.row().w(80).justify_center().children(|ui| {
                     ui.text(format!("已选 {count} 个"))
                         .text_size(12)
-                        .text_color(ACCENT);
+                        .text_color(c().accent);
                 });
                 canvas_divider(ui);
                 if ui

@@ -5,10 +5,7 @@ use cpui::Ui;
 use crate::app::state::Workbench;
 use crate::app::window_spec::category_form_window_id;
 use crate::app::window_spec::template_editor_window_id;
-use crate::theme::SETTINGS_DIVIDER;
-use crate::theme::SURFACE;
-use crate::theme::TEXT;
-use crate::theme::WARNING_COLOR;
+use crate::theme::c;
 use crate::theme::dialog_button_theme;
 use crate::theme::dialog_input_theme;
 
@@ -40,9 +37,9 @@ impl Workbench {
             .h_fill()
             .p(20)
             .gap(10)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
-                ui.text("分类名称").text_size(13).text_color(TEXT);
+                ui.text("分类名称").text_size(13).text_color(c().text);
                 ui.with_theme(input_theme, |ui| {
                     if ui
                         .text_input(&mut self.category_input)
@@ -55,7 +52,7 @@ impl Workbench {
                     }
                 });
                 if let Some(error) = self.category_error.clone() {
-                    ui.text(error).text_size(12).text_color(WARNING_COLOR);
+                    ui.text(error).text_size(12).text_color(c().warning);
                 }
                 ui.spacer();
                 ui.row().w_fill().justify_end().gap(10).children(|ui| {
@@ -138,11 +135,11 @@ impl Workbench {
             .w_fill()
             .h_fill()
             .gap(0)
-            .bg(SURFACE)
+            .bg(c().surface)
             .children(|ui| {
                 ui.column().w_fill().h_fill().p(22).gap(14).children(|ui| {
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text("标题").text_size(13).text_color(TEXT);
+                        ui.text("标题").text_size(13).text_color(c().text);
                         ui.with_theme(input_theme, |ui| {
                             ui.text_input(&mut self.template_name)
                                 .placeholder("请输入模板标题")
@@ -152,7 +149,7 @@ impl Workbench {
                     });
                     ui.column().w_fill().gap(8).children(|ui| {
                         ui.row().w_fill().items_center().children(|ui| {
-                            ui.text("分类").text_size(13).text_color(TEXT);
+                            ui.text("分类").text_size(13).text_color(c().text);
                             ui.spacer();
                             if ui.with_theme(button_theme, |ui| {
                                 ui.button("新建分类")
@@ -170,7 +167,7 @@ impl Workbench {
                         });
                     });
                     ui.column().w_fill().gap(8).children(|ui| {
-                        ui.text("内容").text_size(13).text_color(TEXT);
+                        ui.text("内容").text_size(13).text_color(c().text);
                         ui.with_theme(input_theme, |ui| {
                             ui.textarea(&mut self.template_prompt)
                                 .placeholder("请输入提示词内容")
@@ -179,7 +176,7 @@ impl Workbench {
                         });
                     });
                 });
-                ui.column().w_fill().h(1).bg(SETTINGS_DIVIDER);
+                ui.column().w_fill().h(1).bg(c().divider);
                 ui.row()
                     .w_fill()
                     .h(64)
@@ -187,7 +184,7 @@ impl Workbench {
                     .items_center()
                     .justify_end()
                     .gap(10)
-                    .bg(SURFACE)
+                    .bg(c().surface)
                     .children(|ui| {
                         if ui.with_theme(button_theme, |ui| {
                             ui.button("取消").outline().w(84).clicked()
